@@ -46,14 +46,13 @@
 //!   With [`Request::send_streaming`] it bounds everything up to the
 //!   response head (and the end of the request body); the body is then
 //!   read without a deadline, only [`Request::timeout`] between chunks,
-//!   except by [`BodyReader::read_to_end`], which keeps to it. The total
-//!   timeout is always on: a longer one can't outlast the call limit,
-//!   past which the watchdog stops the instance instead of the plugin
-//!   getting an error. Work that may take longer belongs
-//!   across calls, with a plugin whose manifest sets
-//!   `runtime.tick_interval_ms` (readiness wakeups need one): drain a
-//!   big or slow download from a kept [`BodyReader`] a little each
-//!   `tick`, and send a long poll with raw `wasi:http`
+//!   except by [`BodyReader::read_to_end`], which keeps to it. A longer
+//!   total timeout doesn't lengthen the call limit: past that, the
+//!   watchdog stops the instance instead of the plugin getting an error.
+//!   Work that may take longer belongs across calls, with a plugin whose
+//!   manifest sets `runtime.tick_interval_ms` (readiness wakeups need
+//!   one): drain a big or slow download from a kept [`BodyReader`] a
+//!   little each `tick`, and send a long poll with raw `wasi:http`
 //!   (`outgoing-handler.handle`), keep the `future-incoming-response`,
 //!   and take the response with `get` in the `tick` its arrival wakes.
 //! - **Limits.** Bodies over [`Request::max_body`] (1 MiB by default) end
