@@ -828,6 +828,20 @@ mod tests {
         assert!(!reopened.instance_is_camera("inst"));
     }
 
+    /// Clearing an unreadable override on a row with no floor removes
+    /// the row, in memory, on disk and in the camera index.
+    #[test]
+    fn clearing_an_unreadable_override_on_an_empty_row_removes_it() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        store_raw(&db, "", Some("toaster"));
+        let store = DeviceMetaStore::open(Arc::clone(&db)).unwrap();
+        assert!(store.instance_is_camera("inst"));
+        store.set_override(DEV, None, None).unwrap();
+        assert_eq!(store.get(DEV), None);
+        assert!(!store.instance_is_camera("inst"));
+        assert_eq!(DeviceMetaStore::open(db).unwrap().get(DEV), None);
+    }
+
     /// Setting a new override on a row with an unreadable override
     /// replaces it, and memory matches disk afterwards.
     #[test]
