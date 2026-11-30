@@ -42,18 +42,17 @@
 //!   a request that runs out its total timeout still leaves the plugin
 //!   time to handle the error, as long as the call spent less than 5 s
 //!   before sending it (the watchdog counts from the start of the call;
-//!   set a shorter total timeout for a request sent later in a call). With [`Request::send_streaming`] it
-//!   bounds everything up to the response head (and the end of the
-//!   request body); the body is then read without a deadline, only
-//!   [`Request::timeout`] between chunks, except by
-//!   [`BodyReader::read_to_end`], which keeps to it. A plugin can change
-//!   it ([`Request::total_timeout`], [`Request::no_total_timeout`]), but
-//!   not the call limit: past it the watchdog stops the instance instead
-//!   of the plugin getting an error. Work that may take longer belongs
-//!   across calls, with a plugin whose manifest sets
-//!   `runtime.tick_interval_ms` (readiness wakeups need one): drain a
-//!   big or slow download from a kept [`BodyReader`] a little each
-//!   `tick`, and send a long poll with raw `wasi:http`
+//!   set a shorter total timeout for a request sent later in a call).
+//!   With [`Request::send_streaming`] it bounds everything up to the
+//!   response head (and the end of the request body); the body is then
+//!   read without a deadline, only [`Request::timeout`] between chunks,
+//!   except by [`BodyReader::read_to_end`], which keeps to it. A longer
+//!   total timeout doesn't lengthen the call limit: past that, the
+//!   watchdog stops the instance instead of the plugin getting an error.
+//!   Work that may take longer belongs across calls, with a plugin whose
+//!   manifest sets `runtime.tick_interval_ms` (readiness wakeups need
+//!   one): drain a big or slow download from a kept [`BodyReader`] a
+//!   little each `tick`, and send a long poll with raw `wasi:http`
 //!   (`outgoing-handler.handle`), keep the `future-incoming-response`,
 //!   and take the response with `get` in the `tick` its arrival wakes.
 //! - **Limits.** Bodies over [`Request::max_body`] (1 MiB by default) end
@@ -312,8 +311,7 @@ struct Deadline {
 
 impl Deadline {
     /// `limit` from now; none for a limit too far out to represent.
-    fn after(limit: Option<Duration>) -> Option<Self> {
-        let limit = limit?;
+    fn after(limit: Duration) -> Option<Self> {
         Some(Self {
             at: Instant::now().checked_add(limit)?,
             limit,
@@ -408,7 +406,7 @@ pub struct Request {
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     timeout: Duration,
-    total_timeout: Option<Duration>,
+    total_timeout: Duration,
     max_body: usize,
     max_redirects: u8,
     /// Header names a `connection` header nominated as hop-by-hop.
@@ -425,7 +423,7 @@ impl Request {
             headers: Vec::new(),
             body: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
-            total_timeout: Some(DEFAULT_TOTAL_TIMEOUT),
+            total_timeout: DEFAULT_TOTAL_TIMEOUT,
             max_body: DEFAULT_MAX_BODY,
             max_redirects: MAX_REDIRECTS,
             connection_options: Vec::new(),
@@ -514,19 +512,7 @@ impl Request {
     /// as [`Error::TotalTimeout`] (maybe sent).
     #[must_use]
     pub fn total_timeout(mut self, limit: Duration) -> Self {
-        self.total_timeout = Some(limit);
-        self
-    }
-
-    /// No [`Request::total_timeout`]: only [`Request::timeout`] bounds
-    /// the request, each phase on its own, so a server that trickles its
-    /// body keeps [`Request::send`] busy for as long as it trickles. The
-    /// host's per-call watchdog then stops the instance once the call
-    /// returns past its limit, where a total timeout would have returned
-    /// an error in time.
-    #[must_use]
-    pub fn no_total_timeout(mut self) -> Self {
-        self.total_timeout = None;
+        self.total_timeout = limit;
         self
     }
 
@@ -1752,11 +1738,10 @@ mod tests {
 
     #[test]
     fn total_timeouts_beyond_the_clock_are_none() {
-        assert!(Deadline::after(None).is_none());
-        assert!(Deadline::after(Some(Duration::MAX)).is_none());
-        let deadline = Deadline::after(Some(Duration::from_secs(60))).expect("deadline");
+        assert!(Deadline::after(Duration::MAX).is_none());
+        let deadline = Deadline::after(Duration::from_secs(60)).expect("deadline");
         assert!(deadline.left().is_ok());
-        let past = Deadline::after(Some(Duration::ZERO)).expect("deadline");
+        let past = Deadline::after(Duration::ZERO).expect("deadline");
         assert!(matches!(
             past.left(),
             Err(Error::TotalTimeout { limit, dispatched: true }) if limit.is_zero()
@@ -1786,13 +1771,11 @@ mod tests {
     }
 
     #[test]
-    fn a_total_timeout_is_on_unless_turned_off() {
+    fn the_total_timeout_defaults_to_25_s_and_can_be_changed() {
         let request = Request::get("http://h");
-        assert_eq!(request.total_timeout, Some(DEFAULT_TOTAL_TIMEOUT));
-        assert_eq!(request.clone().no_total_timeout().total_timeout, None);
-        let longer = request
-            .no_total_timeout()
-            .total_timeout(Duration::from_secs(90));
-        assert_eq!(longer.total_timeout, Some(Duration::from_secs(90)));
+        assert_eq!(request.total_timeout, DEFAULT_TOTAL_TIMEOUT);
+        assert_eq!(DEFAULT_TOTAL_TIMEOUT, Duration::from_secs(25));
+        let shorter = request.total_timeout(Duration::from_secs(5));
+        assert_eq!(shorter.total_timeout, Duration::from_secs(5));
     }
 }
