@@ -870,15 +870,19 @@ mod tests {
         let db = Arc::new(Db::open_in_memory().unwrap());
         store_raw(&db, "teleporter", Some("toaster"));
         let store = DeviceMetaStore::open(Arc::clone(&db)).unwrap();
-        store
-            .observe(DEV, "inst", DeviceClass::of(DeviceCategory::Lock))
-            .unwrap();
+        // No readable floor, but the unknown entry keeps the row.
         let row = store.set_override(DEV, None, None).unwrap();
         assert!(!row.unreadable_override);
         assert!(row.is_unreadable(), "the floor entry is still unknown");
-        assert!(row.sensitive_floor.contains(SensitiveCategory::Lock));
-        assert_eq!(store.get(DEV), Some(row.clone()), "clearing kept the row");
+        assert!(row.sensitive_floor.is_empty());
+        assert_eq!(store.get(DEV), Some(row), "clearing kept the row");
         assert!(store.instance_is_camera("inst"));
+        store
+            .observe(DEV, "inst", DeviceClass::of(DeviceCategory::Lock))
+            .unwrap();
+        let row = store.get(DEV).unwrap();
+        assert!(row.sensitive_floor.contains(SensitiveCategory::Lock));
+        assert_eq!(row.unreadable_floor, ["teleporter"]);
         let reopened = DeviceMetaStore::open(db).unwrap();
         assert_eq!(reopened.get(DEV), Some(row));
         assert!(reopened.instance_is_camera("inst"));
