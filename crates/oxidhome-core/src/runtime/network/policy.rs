@@ -943,7 +943,7 @@ impl NetworkPolicy {
                 instance_id = %self.instance_id,
                 networks = ?hidden,
                 "the network grant narrows the requested rules below these interface networks: \
-                 local-networks leaves them out and subnet broadcast to them is refused",
+                 local-networks leaves them out, and subnet broadcast to the IPv4 ones is refused",
             );
         }
     }

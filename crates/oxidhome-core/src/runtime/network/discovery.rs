@@ -76,10 +76,10 @@ impl DiscoverySocket {
 
     /// Up to `max` waiting datagrams the rules allow (see the WIT
     /// `receive`). Empty only when nothing is queued: a call that
-    /// discards [`MAX_DISCARDS`] refused datagrams before reading an
-    /// allowed one answers `would-block` instead, as more may wait
-    /// behind them.
-    fn receive(&mut self, max: usize) -> Result<Vec<Datagram>, ErrorCode> {
+    /// discards `max_discards` ([`MAX_DISCARDS`]) refused datagrams
+    /// before reading an allowed one answers `would-block` instead, as
+    /// more may wait behind them.
+    fn receive(&mut self, max: usize, max_discards: usize) -> Result<Vec<Datagram>, ErrorCode> {
         if let Some(e) = self.pending_error.take() {
             return Err(error_code(&e));
         }
@@ -95,7 +95,7 @@ impl DiscoverySocket {
                 // `wasi:sockets` receives.
                 Ok(_) => {
                     discarded += 1;
-                    if discarded == MAX_DISCARDS {
+                    if discarded >= max_discards {
                         // Not known to be drained: an empty answer would
                         // say it is.
                         if out.is_empty() {
@@ -518,7 +518,7 @@ impl host_network::HostDiscoverySocket for PluginState {
         max_results: u32,
     ) -> Result<Vec<Datagram>, ErrorCode> {
         let max = usize::try_from(max_results).map_or(MAX_RECEIVE, |n| n.min(MAX_RECEIVE));
-        self.discovery_socket(&this)?.receive(max)
+        self.discovery_socket(&this)?.receive(max, MAX_DISCARDS)
     }
 
     async fn subscribe(
@@ -615,15 +615,15 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
     }
 
+    /// A small discard bound, so the tests' floods fit any receive
+    /// buffer.
+    const BOUND: usize = 4;
+
     /// A discovery socket on loopback that admits only `allowed`.
     fn socket_admitting(allowed: SocketAddr) -> DiscoverySocket {
         let rule: oxidhome_manifest::NetworkRule = format!("udp://{allowed}").parse().unwrap();
         let policy = NetworkPolicy::new("inst-1", &[rule], None, crate::clock::Clock::system());
         let (socket, readiness) = bind(false, 0).unwrap();
-        // Room for the flood below on every system.
-        socket2::SockRef::from(&socket)
-            .set_recv_buffer_size(1 << 20)
-            .unwrap();
         DiscoverySocket {
             socket,
             readiness,
@@ -643,7 +643,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             socket.socket.local_addr().unwrap().port(),
         ));
-        let flood = MAX_DISCARDS + 10;
+        let flood = BOUND + 10;
         for _ in 0..flood {
             refused.send_to(b"no", to).unwrap();
         }
@@ -653,7 +653,7 @@ mod tests {
 
         // The bound is reached before the allowed datagram: not "empty".
         assert!(matches!(
-            socket.receive(MAX_RECEIVE),
+            socket.receive(MAX_RECEIVE, BOUND),
             Err(ErrorCode::WouldBlock)
         ));
         // The readiness wait discards the rest and finds it, so the
@@ -664,11 +664,11 @@ mod tests {
         )
         .await
         .expect("ready");
-        let got = socket.receive(MAX_RECEIVE).unwrap();
+        let got = socket.receive(MAX_RECEIVE, BOUND).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].data, b"yes");
         // Now really drained.
-        assert_eq!(socket.receive(MAX_RECEIVE).unwrap().len(), 0);
+        assert_eq!(socket.receive(MAX_RECEIVE, BOUND).unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -681,16 +681,16 @@ mod tests {
             socket.socket.local_addr().unwrap().port(),
         ));
         allowed.send_to(b"first", to).unwrap();
-        for _ in 0..MAX_DISCARDS {
+        for _ in 0..BOUND {
             refused.send_to(b"no", to).unwrap();
         }
         allowed.send_to(b"second", to).unwrap();
         socket.readiness.readable().await.unwrap();
-        let got = socket.receive(MAX_RECEIVE).unwrap();
+        let got = socket.receive(MAX_RECEIVE, BOUND).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].data, b"first");
-        let got = socket.receive(MAX_RECEIVE).unwrap();
+        let got = socket.receive(MAX_RECEIVE, BOUND).unwrap();
         assert_eq!(got[0].data, b"second");
-        assert_eq!(socket.receive(MAX_RECEIVE).unwrap().len(), 0);
+        assert_eq!(socket.receive(MAX_RECEIVE, BOUND).unwrap().len(), 0);
     }
 }

@@ -21,7 +21,13 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const PLUGIN_ID: &str = "example.net-grants";
-const REQUESTED: [&str; 2] = ["tcp://192.168.0.0/16:554", "https://api.example.com"];
+/// Loopback is on every host, so narrowing below it always hides
+/// `127.0.0.0/8` from `local-networks`.
+const REQUESTED: [&str; 3] = [
+    "tcp://192.168.0.0/16:554",
+    "https://api.example.com",
+    "udp://127.0.0.0/8:9999",
+];
 /// The operator's grant: one camera out of the requested subnet, and a
 /// rule the request doesn't cover (grants nothing).
 const GRANTED: [&str; 2] = ["tcp://192.168.1.20:554", "udp://10.0.0.0/8:53"];
@@ -531,15 +537,17 @@ fn network(granted: &[&str]) -> Value {
 }
 
 /// The host's interface networks `REQUESTED` covers whole and `granted`
-/// doesn't (host-dependent: whatever `192.168.0.0/16` networks it is on).
+/// doesn't: `127.0.0.0/8`, and whatever `192.168.0.0/16` networks the
+/// host is on.
 fn hidden_local_networks(granted: &[&str]) -> Value {
     let rules = |list: &[&str]| -> Vec<oxidhome_manifest::NetworkRule> {
         list.iter().map(|r| r.parse().unwrap()).collect()
     };
-    json!(
-        oxidhome_core::state::NetworkGrants::new(&rules(&REQUESTED), &rules(granted))
-            .hidden_local_networks()
-    )
+    let hidden = oxidhome_core::state::NetworkGrants::new(&rules(&REQUESTED), &rules(granted))
+        .hidden_local_networks();
+    // Never a tautology: every grant the tests set leaves loopback out.
+    assert!(hidden.iter().any(|net| net == "127.0.0.0/8"), "{hidden:?}");
+    json!(hidden)
 }
 
 /// An installed plugin (grant = request), the owner and a wildcard

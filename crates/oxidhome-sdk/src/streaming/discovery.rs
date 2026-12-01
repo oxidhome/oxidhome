@@ -219,8 +219,8 @@ impl DiscoverySocket {
     }
 
     /// Up to `max` (at most [`MAX_RECV`]) waiting datagrams, without
-    /// blocking. Empty means drained: nothing else was queued when the
-    /// call returned.
+    /// blocking. Empty (for a `max` above 0) means drained: nothing else
+    /// was queued when the call returned.
     ///
     /// The host discards datagrams from senders the rules refuse, at
     /// most 256 per call. When it reaches that bound before an allowed
