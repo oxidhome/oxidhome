@@ -350,8 +350,9 @@ pub(super) type TlsStream = tokio_rustls::client::TlsStream<tokio::net::TcpStrea
 /// failing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(super) enum PinDenial {
-    // The pin and the certificate seen come first: audit rows keep only
-    // the first 128 bytes.
+    // The pin comes first: audit rows keep only the first 128 bytes, which
+    // always hold a keyed pin whole (the sha256 seen may be cut after a
+    // long key or host).
     #[error(
         "pin {pin} refuses sha256 {seen} (pinned sha256 {pinned}); reset the pin if the \
          device's certificate changed"
@@ -462,9 +463,10 @@ pub(super) async fn connect(
         Some(Trust::FirstUse(seen)) => {
             let pins = Arc::clone(&client.pins);
             let (policy, target) = (Arc::clone(policy), target.to_owned());
-            // A keyed pin's audit row names its key too.
+            // A keyed pin's audit row names its key too, first, so the
+            // 128-byte cap never cuts it.
             let audited = if key.is_keyed() {
-                format!("{target}/{pin}")
+                format!("{pin}/{target}")
             } else {
                 target.clone()
             };
@@ -482,7 +484,8 @@ pub(super) async fn connect(
                         target: "host.network",
                         instance_id = %key.instance_id,
                         url = %target,
-                        pin = %logged_pin,
+                        // Not `pin`: the log store masks a field so named.
+                        tls_pin = %logged_pin,
                         sha256 = %seen.to_hex(),
                         "trusting a certificate the system roots don't vouch for, on first use",
                     );

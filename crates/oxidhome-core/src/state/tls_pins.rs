@@ -829,6 +829,21 @@ mod tests {
         ] {
             assert!(PinKey::keyed("cam", bad).is_none(), "{bad:?}");
         }
+        // A key named like a credential is not read as one by the audit
+        // scrubber: the fingerprint after it survives.
+        let sha = fp(7).to_hex();
+        for name in ["secret", "pin", "token", "password"] {
+            let target = PinKey::keyed("cam", name).unwrap().target();
+            for row in [
+                format!("net.tls_pin_purge/u/cam/{target}/sha256:{sha}"),
+                format!("pin {target} refuses sha256 {sha} (pinned sha256 {sha})"),
+            ] {
+                assert_eq!(crate::redact::scrub_text(&row), row, "{name}");
+            }
+        }
+        // As `key:secret:0` it would be.
+        let with_port = format!("net.tls_pin_purge/u/cam/key:secret:0/sha256:{sha}");
+        assert_ne!(crate::redact::scrub_text(&with_port), with_port);
         // No request host is stored with the prefix.
         assert!(!normalize_host("[::1]").starts_with(KEYED_HOST_PREFIX));
     }
