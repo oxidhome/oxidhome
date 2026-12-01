@@ -151,7 +151,8 @@ wasm = "kv_counter.wasm"
     )
     .expect("write manifest");
 
-    let engine = Engine::with_state_dir(support::tempdir("engine-state").path()).expect("engine");
+    let engine_state = support::tempdir("engine-state");
+    let engine = Engine::with_state_dir(engine_state.path()).expect("engine");
     let mut instance = PluginInstance::load(&engine, dir.path(), "kv_counter_bare")
         .await
         .expect("load (instantiation must succeed)");

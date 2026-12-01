@@ -36,8 +36,9 @@ struct ThreadCapture;
 
 impl std::io::Write for ThreadCapture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        CAPTURE.with_borrow(|c| {
-            if let Some(c) = c {
+        // `try_with`: an event during thread teardown is dropped, not a panic.
+        let _ = CAPTURE.try_with(|c| {
+            if let Some(c) = &*c.borrow() {
                 c.lock().expect("capture lock").extend_from_slice(buf);
             }
         });
@@ -48,15 +49,17 @@ impl std::io::Write for ThreadCapture {
     }
 }
 
-/// Capture the log lines this thread emits from now on.
+/// Install the global subscriber that routes each log line to its
+/// thread's capture buffer. Every test here calls it first.
 ///
-/// A global subscriber routes each line to its thread's buffer. A
-/// `set_default` subscriber can't be used here: while it is the only
+/// A `set_default` subscriber can't be used: while it is the only
 /// dispatcher registered, tracing computes a callsite's cached
 /// interest against whatever dispatcher is current on the thread that
 /// first hits it, so a parallel test reaching the host's `log`
 /// callsite first (with no subscriber) disables it for every thread.
-fn capture_logs() -> Arc<Mutex<Vec<u8>>> {
+/// The same goes for a callsite first hit while the global one is
+/// being installed, hence the call at the start of every test.
+fn init_logs() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         let subscriber = tracing_subscriber::registry().with(
@@ -68,6 +71,11 @@ fn capture_logs() -> Arc<Mutex<Vec<u8>>> {
         );
         tracing::subscriber::set_global_default(subscriber).expect("global subscriber");
     });
+}
+
+/// Capture the log lines this thread emits from now on.
+fn capture_logs() -> Arc<Mutex<Vec<u8>>> {
+    init_logs();
     let buf = Arc::<Mutex<Vec<u8>>>::default();
     CAPTURE.set(Some(Arc::clone(&buf)));
     buf
@@ -167,6 +175,7 @@ async fn drain_events_dispatches_to_plugin_on_event() {
 /// next `on-event`, not only before the next drain.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stop_ends_a_drain_between_deliveries() {
+    init_logs();
     let _switch_wasm = support::build_example("simulated-switch", "simulated_switch.wasm");
     let _recorder_wasm = support::build_example("event-recorder", "event_recorder.wasm");
     let examples = support::workspace_root().join("examples");
