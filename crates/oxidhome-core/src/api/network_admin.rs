@@ -139,6 +139,10 @@ pub struct NetworkGrantView {
     /// Its network rules after the change, as the plugin listings show
     /// them.
     pub network: NetworkGrants,
+    /// The host's interface networks the request covers whole and the
+    /// new grant doesn't: hidden from the plugin's `local-networks`, and
+    /// subnet broadcast to them is refused (ADR-0010).
+    pub hidden_local_networks: Vec<String>,
     /// Instances restarted so they run under the new grant.
     pub restarted: Vec<String>,
     /// Instances that were running but didn't restart, with why: still
@@ -270,6 +274,7 @@ pub async fn change_network_grant(
         };
         Ok(NetworkGrantView {
             plugin_id,
+            hidden_local_networks: change.network.hidden_local_networks(),
             network: change.network,
             restarted,
             not_restarted,

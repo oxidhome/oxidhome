@@ -183,6 +183,17 @@ impl NetworkGrants {
             render(&self.effective),
         )
     }
+
+    /// The host's interface networks the request covers whole and the
+    /// effective rules don't, in CIDR syntax: what the narrowed grant
+    /// hides from `local-networks` and subnet broadcast (ADR-0010).
+    #[must_use]
+    pub fn hidden_local_networks(&self) -> Vec<String> {
+        crate::runtime::network::hidden_local_networks(&self.requested, &self.effective)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
 }
 
 impl InstalledPlugin {

@@ -530,6 +530,18 @@ fn network(granted: &[&str]) -> Value {
     json!({"requested": REQUESTED, "granted": granted, "effective": granted})
 }
 
+/// The host's interface networks `REQUESTED` covers whole and `granted`
+/// doesn't (host-dependent: whatever `192.168.0.0/16` networks it is on).
+fn hidden_local_networks(granted: &[&str]) -> Value {
+    let rules = |list: &[&str]| -> Vec<oxidhome_manifest::NetworkRule> {
+        list.iter().map(|r| r.parse().unwrap()).collect()
+    };
+    json!(
+        oxidhome_core::state::NetworkGrants::new(&rules(&REQUESTED), &rules(granted))
+            .hidden_local_networks()
+    )
+}
+
 /// An installed plugin (grant = request), the owner and a wildcard
 /// token, and a router.
 struct Granting {
@@ -611,7 +623,13 @@ async fn the_owner_narrows_and_resets_the_grant_over_rest() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        json!({"plugin_id": PLUGIN_ID, "network": network(&CAMERA), "restarted": [], "not_restarted": []})
+        json!({
+            "plugin_id": PLUGIN_ID,
+            "network": network(&CAMERA),
+            "hidden_local_networks": hidden_local_networks(&CAMERA),
+            "restarted": [],
+            "not_restarted": [],
+        })
     );
     assert_eq!(g.listed().await, network(&CAMERA));
 

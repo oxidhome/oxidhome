@@ -40,7 +40,8 @@
 //!   local link.
 //!
 //! The socket never blocks: [`DiscoverySocket::recv`] returns what is
-//! waiting. When the manifest sets `tick_interval_ms`, the host ticks the
+//! waiting, empty once drained, or `WouldBlock` when a flood of refused
+//! datagrams may still hide an allowed one. When the manifest sets `tick_interval_ms`, the host ticks the
 //! plugin early when a datagram is waiting, as for other sockets.
 //!
 //! [`local_networks`] lists the host's interface networks that one of
@@ -211,11 +212,19 @@ impl DiscoverySocket {
     }
 
     /// Up to `max` (at most [`MAX_RECV`]) waiting datagrams, without
-    /// blocking; empty when none is waiting.
+    /// blocking. Empty means drained: nothing else was queued when the
+    /// call returned.
+    ///
+    /// The host discards datagrams from senders the rules refuse, at
+    /// most 256 per call. When it reaches that bound before an allowed
+    /// datagram, the call fails with `WouldBlock`: one may be queued
+    /// behind the rest, so call again (or wait on
+    /// [`subscribe`](Self::subscribe) or the next tick, which wake only
+    /// when an allowed datagram is waiting) before closing the socket.
     ///
     /// # Errors
     ///
-    /// A socket error the OS reported.
+    /// `WouldBlock` as above; otherwise a socket error the OS reported.
     pub fn recv(&self, max: usize) -> io::Result<Vec<Datagram>> {
         let max = u32::try_from(max.min(MAX_RECV)).unwrap_or(0);
         self.inner
