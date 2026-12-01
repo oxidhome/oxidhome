@@ -4656,7 +4656,7 @@ pub struct NetworkGrantChangeView<'a> {
     >,
     /// The host's interface networks the request covers whole and the new
     /// grant doesn't: hidden from the plugin's `local-networks`, and subnet
-    /// broadcast to them is refused (ADR-0010).
+    /// broadcast to the IPv4 ones is refused (ADR-0010).
     ///
     /// Field 5: `hidden_local_networks`
     pub hidden_local_networks: ::buffa::RepeatedView<'a, &'a str>,
@@ -5043,7 +5043,7 @@ impl NetworkGrantChangeOwnedView {
     }
     /// The host's interface networks the request covers whole and the new
     /// grant doesn't: hidden from the plugin's `local-networks`, and subnet
-    /// broadcast to them is refused (ADR-0010).
+    /// broadcast to the IPv4 ones is refused (ADR-0010).
     ///
     /// Field 5: `hidden_local_networks`
     #[must_use]

@@ -2564,7 +2564,7 @@ pub struct NetworkGrantChange {
     pub not_restarted: ::buffa::alloc::vec::Vec<NotRestartedInstance>,
     /// The host's interface networks the request covers whole and the new
     /// grant doesn't: hidden from the plugin's `local-networks`, and subnet
-    /// broadcast to them is refused (ADR-0010).
+    /// broadcast to the IPv4 ones is refused (ADR-0010).
     ///
     /// Field 5: `hidden_local_networks`
     #[serde(

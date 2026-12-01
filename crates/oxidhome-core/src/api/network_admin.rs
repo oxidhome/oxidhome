@@ -141,7 +141,7 @@ pub struct NetworkGrantView {
     pub network: NetworkGrants,
     /// The host's interface networks the request covers whole and the
     /// new grant doesn't: hidden from the plugin's `local-networks`, and
-    /// subnet broadcast to them is refused (ADR-0010).
+    /// subnet broadcast to the IPv4 ones is refused (ADR-0010).
     pub hidden_local_networks: Vec<String>,
     /// Instances restarted so they run under the new grant.
     pub restarted: Vec<String>,

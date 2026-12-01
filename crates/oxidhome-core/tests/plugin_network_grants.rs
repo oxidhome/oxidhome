@@ -672,6 +672,8 @@ async fn the_owner_narrows_and_resets_the_grant_over_rest() {
     let (status, body) = api_status(&g.router, &g.owner, "DELETE", &uri, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["network"], expected_reset());
+    // The whole request hides nothing.
+    assert_eq!(body["hidden_local_networks"], json!([]), "{body}");
     assert_eq!(
         grant_audit_paths(&g.engine),
         [
@@ -796,10 +798,11 @@ async fn the_owner_narrows_and_resets_the_grant_over_connect() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["change"]["network"], network(&API));
-    // Proto JSON leaves an empty list out.
-    let hidden = &body["change"]["hiddenLocalNetworks"];
-    let hidden = if hidden.is_null() { &json!([]) } else { hidden };
-    assert_eq!(*hidden, hidden_local_networks(&API), "{body}");
+    assert_eq!(
+        body["change"]["hiddenLocalNetworks"],
+        hidden_local_networks(&API),
+        "{body}"
+    );
     let listed = api_json(
         &g.router,
         &g.owner,
