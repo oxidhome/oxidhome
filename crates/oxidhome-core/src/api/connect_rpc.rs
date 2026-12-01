@@ -1297,6 +1297,7 @@ impl OxidHomePlugins {
                 effective,
                 ..Default::default()
             }),
+            hidden_local_networks: view.hidden_local_networks,
             restarted: view.restarted,
             not_restarted: view
                 .not_restarted

@@ -72,6 +72,16 @@ pub(crate) async fn in_invocation<F: std::future::Future>(
     }
 }
 
+/// The host's interface networks that `requested` rules cover whole and
+/// `granted` ones don't: what narrowing a grant hides from
+/// `local-networks` and subnet broadcast (ADR-0010).
+pub(crate) fn hidden_local_networks(
+    requested: &[oxidhome_manifest::NetworkRule],
+    granted: &[oxidhome_manifest::NetworkRule],
+) -> Vec<ipnet::IpNet> {
+    policy::hidden_local_networks(requested, granted, &discovery::interface_networks())
+}
+
 /// Whether `world` gets WASI sockets and HTTP.
 pub(crate) const fn is_streaming(world: World) -> bool {
     world.has_network()

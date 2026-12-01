@@ -883,7 +883,8 @@ impl IntoResponse for NetworkGrantApiError {
 /// lie inside one the manifest requests: a grant narrows the request,
 /// never widens it. Running instances restart under the new grant.
 /// `policy.manage`: the owner only. Answers the new rules (as the
-/// listings show them) and the restarted instances.
+/// listings show them), the interface networks the grant hides from
+/// `local-networks` and the restarted instances.
 ///
 /// # Errors
 /// - `400` a bad body, a rule that doesn't parse, widens the request,

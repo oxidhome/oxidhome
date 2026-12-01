@@ -192,6 +192,12 @@ pub(crate) struct NetworkPolicy {
     /// against it, so uninstalling deletes them.
     installation_uuid: Arc<str>,
     rules: Vec<CompiledRule>,
+    /// The manifest's requested rules, when the grant narrows them:
+    /// what [`Self::warn_hidden_local_networks`] compares against.
+    requested: Vec<CompiledRule>,
+    /// Whether the instance was warned that its grant hides interface
+    /// networks from `local-networks`.
+    hidden_warned: std::sync::atomic::AtomicBool,
     resolved: Mutex<Resolved>,
     audit: Mutex<AuditBucket>,
     audit_log: Option<Arc<crate::state::AuditLog>>,
@@ -327,6 +333,48 @@ impl CompiledRule {
             RuleHost::Name(_) | RuleHost::Suffix(_) => false,
         }
     }
+}
+
+/// The networks of `interfaces` one of `rules` covers whole, sorted and
+/// deduplicated.
+fn covered_networks(
+    rules: &[CompiledRule],
+    interfaces: &[IpNet],
+) -> std::collections::BTreeSet<IpNet> {
+    interfaces
+        .iter()
+        .map(|net| canonical_net(*net))
+        .filter(|net| rules.iter().any(|rule| rule.covers_net(net)))
+        .collect()
+}
+
+/// The networks of `interfaces` that `requested` covers whole and
+/// `granted` doesn't: what narrowing the grant hid from
+/// `local-networks`. At most [`MAX_LOCAL_NETWORKS`].
+fn hidden_networks(
+    requested: &[CompiledRule],
+    granted: &[CompiledRule],
+    interfaces: &[IpNet],
+) -> Vec<IpNet> {
+    covered_networks(requested, interfaces)
+        .difference(&covered_networks(granted, interfaces))
+        .copied()
+        .take(MAX_LOCAL_NETWORKS)
+        .collect()
+}
+
+/// [`hidden_networks`] for manifest rules: the interface networks a
+/// grant of `granted` under a request of `requested` hides from
+/// `local-networks` (and from subnet broadcast).
+pub(crate) fn hidden_local_networks(
+    requested: &[NetworkRule],
+    granted: &[NetworkRule],
+    interfaces: &[IpNet],
+) -> Vec<IpNet> {
+    let compile = |rules: &[NetworkRule]| -> Vec<CompiledRule> {
+        rules.iter().map(CompiledRule::compile).collect()
+    };
+    hidden_networks(&compile(requested), &compile(granted), interfaces)
 }
 
 /// Whether `ip` is a destination only a discovery socket may reach: the
@@ -702,6 +750,8 @@ impl NetworkPolicy {
             instance_id: Arc::from(instance_id),
             installation_uuid: Arc::from(""),
             rules: rules.iter().map(CompiledRule::compile).collect(),
+            requested: Vec::new(),
+            hidden_warned: std::sync::atomic::AtomicBool::new(false),
             resolved: Mutex::default(),
             audit: Mutex::new(AuditBucket::new(clock.std_instant())),
             audit_log,
@@ -870,12 +920,32 @@ impl NetworkPolicy {
     /// any proto) covers whole, under the class rules of [`covers`].
     /// Sorted, deduplicated, at most [`MAX_LOCAL_NETWORKS`].
     pub(crate) fn local_networks(&self, interfaces: &[IpNet]) -> Vec<IpNet> {
-        let listed: std::collections::BTreeSet<IpNet> = interfaces
-            .iter()
-            .map(|net| canonical_net(*net))
-            .filter(|net| self.rules.iter().any(|rule| rule.covers_net(net)))
-            .collect();
-        listed.into_iter().take(MAX_LOCAL_NETWORKS).collect()
+        covered_networks(&self.rules, interfaces)
+            .into_iter()
+            .take(MAX_LOCAL_NETWORKS)
+            .collect()
+    }
+
+    /// Warn once per instance when its grant hides an interface network
+    /// from `local-networks` that the manifest's request covers whole:
+    /// the owner narrowed the grant below it, so subnet broadcast and
+    /// sweeps of that network are lost.
+    pub(crate) fn warn_hidden_local_networks(&self, interfaces: &[IpNet]) {
+        use std::sync::atomic::Ordering;
+        if self.requested.is_empty() || self.hidden_warned.load(Ordering::Relaxed) {
+            return;
+        }
+        let hidden = hidden_networks(&self.requested, &self.rules, interfaces);
+        if !hidden.is_empty() && !self.hidden_warned.swap(true, Ordering::Relaxed) {
+            let hidden: Vec<String> = hidden.iter().map(ToString::to_string).collect();
+            tracing::warn!(
+                target: "host.network",
+                instance_id = %self.instance_id,
+                networks = ?hidden,
+                "the network grant narrows the requested rules below these interface networks: \
+                 local-networks leaves them out, and subnet broadcast to the IPv4 ones is refused",
+            );
+        }
     }
 
     /// The name rules matching `name` for any of `uses`, after checking
@@ -982,6 +1052,21 @@ impl NetworkPolicy {
     #[must_use]
     pub(crate) fn for_installation(mut self, installation_uuid: Arc<str>) -> Self {
         self.installation_uuid = installation_uuid;
+        self
+    }
+
+    /// Remember the manifest's `requested` rules, so `local-networks`
+    /// can warn when the grant hides a network they cover
+    /// ([`Self::warn_hidden_local_networks`]). Kept only when they differ
+    /// from the granted ones.
+    pub(crate) fn with_requested(
+        mut self,
+        requested: &[NetworkRule],
+        granted: &[NetworkRule],
+    ) -> Self {
+        if requested != granted {
+            self.requested = requested.iter().map(CompiledRule::compile).collect();
+        }
         self
     }
 
@@ -1952,5 +2037,77 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(listed, ["127.0.0.0/8", "fe80::/64"]);
+    }
+
+    #[test]
+    fn a_narrowed_grant_hides_the_networks_it_no_longer_covers() {
+        let ifaces = nets(&["192.168.1.0/24", "10.0.0.0/8", "172.16.5.0/24"]);
+        let rules = |list: &[&str]| -> Vec<NetworkRule> {
+            list.iter().map(|r| r.parse().expect("rule")).collect()
+        };
+        let requested = rules(&["udp://192.168.0.0/16:9999", "tcp://172.16.0.0/12:80"]);
+        // One camera out of the first, the second kept whole.
+        let granted = rules(&["udp://192.168.1.20:9999", "tcp://172.16.0.0/12:80"]);
+        let hidden: Vec<String> = hidden_local_networks(&requested, &granted, &ifaces)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(hidden, ["192.168.1.0/24"]);
+        assert_eq!(
+            hidden_local_networks(&requested, &requested, &ifaces),
+            Vec::<IpNet>::new()
+        );
+        // A grant that doesn't narrow below a network hides nothing.
+        let narrower = rules(&["udp://192.168.1.0/24:9999", "tcp://172.16.0.0/12:80"]);
+        assert_eq!(
+            hidden_local_networks(&requested, &narrower, &ifaces),
+            Vec::<IpNet>::new()
+        );
+    }
+
+    #[test]
+    fn a_hidden_local_network_is_warned_about_once() {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let rules = |list: &[&str]| -> Vec<NetworkRule> {
+            list.iter().map(|r| r.parse().expect("rule")).collect()
+        };
+        let requested = rules(&["udp://192.168.0.0/16:9999"]);
+        let granted = rules(&["udp://192.168.1.20:9999"]);
+        let ifaces = nets(&["192.168.1.0/24"]);
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            // Not narrowed: nothing to say.
+            let whole =
+                NetworkPolicy::new("inst-1", &requested, None, crate::clock::Clock::system())
+                    .with_requested(&requested, &requested);
+            whole.warn_hidden_local_networks(&ifaces);
+            let p = NetworkPolicy::new("inst-2", &granted, None, crate::clock::Clock::system())
+                .with_requested(&requested, &granted);
+            assert_eq!(p.local_networks(&ifaces), Vec::<IpNet>::new());
+            for _ in 0..3 {
+                p.warn_hidden_local_networks(&ifaces);
+            }
+        });
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("WARN").count(), 1, "{text}");
+        assert!(
+            text.contains("inst-2") && text.contains("192.168.1.0/24"),
+            "{text}"
+        );
     }
 }

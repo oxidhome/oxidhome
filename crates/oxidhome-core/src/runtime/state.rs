@@ -612,6 +612,10 @@ impl PluginState {
                 self.clock.clone(),
             )
             .for_installation(Arc::clone(&self.installation_uuid))
+            .with_requested(
+                &self.manifest.capabilities.network,
+                &self.granted_capabilities.network,
+            )
             .with_dns(dns),
         );
         self.wasi = build_wasi(

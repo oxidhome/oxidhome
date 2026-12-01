@@ -13,9 +13,16 @@
 //! // the devices that answer, such as `udp://192.168.0.0/16:9999`.
 //! let socket = DiscoverySocket::bind_v4(0)?;
 //! socket.send_to(b"probe", (LIMITED_BROADCAST, 9999).into())?;
-//! // Later, from `tick`:
-//! for datagram in socket.recv(16)? {
-//!     oxidhome_sdk::tracing::info!(from = %datagram.from, "reply");
+//! // Later, from `tick` (`WouldBlock`: refused datagrams filled the
+//! // call; the host wakes the plugin again when an allowed one waits):
+//! match socket.recv(16) {
+//!     Ok(datagrams) => {
+//!         for datagram in datagrams {
+//!             oxidhome_sdk::tracing::info!(from = %datagram.from, "reply");
+//!         }
+//!     }
+//!     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+//!     Err(e) => return Err(e),
 //! }
 //! # Ok::<(), std::io::Error>(())
 //! ```
@@ -40,7 +47,8 @@
 //!   local link.
 //!
 //! The socket never blocks: [`DiscoverySocket::recv`] returns what is
-//! waiting. When the manifest sets `tick_interval_ms`, the host ticks the
+//! waiting, empty once drained, or `WouldBlock` when a flood of refused
+//! datagrams may still hide an allowed one. When the manifest sets `tick_interval_ms`, the host ticks the
 //! plugin early when a datagram is waiting, as for other sockets.
 //!
 //! [`local_networks`] lists the host's interface networks that one of
@@ -211,11 +219,19 @@ impl DiscoverySocket {
     }
 
     /// Up to `max` (at most [`MAX_RECV`]) waiting datagrams, without
-    /// blocking; empty when none is waiting.
+    /// blocking. Empty (for a `max` above 0) means drained: nothing else
+    /// was queued when the call returned.
+    ///
+    /// The host discards datagrams from senders the rules refuse, at
+    /// most 256 per call. When it reaches that bound before an allowed
+    /// datagram, the call fails with `WouldBlock`: one may be queued
+    /// behind the rest, so call again (or wait on
+    /// [`subscribe`](Self::subscribe) or the next tick, which wake only
+    /// when an allowed datagram is waiting) before closing the socket.
     ///
     /// # Errors
     ///
-    /// A socket error the OS reported.
+    /// `WouldBlock` as above; otherwise a socket error the OS reported.
     pub fn recv(&self, max: usize) -> io::Result<Vec<Datagram>> {
         let max = u32::try_from(max.min(MAX_RECV)).unwrap_or(0);
         self.inner

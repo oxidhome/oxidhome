@@ -237,8 +237,15 @@ fn disc(target: &str) -> Result<String, String> {
         UDP_WAIT.as_nanos().try_into().unwrap_or(u64::MAX),
     );
     loop {
-        if let Some(d) = socket.recv(1).map_err(io_err)?.pop() {
-            return Ok(format!("{}@{}", String::from_utf8_lossy(&d.data), d.from));
+        // `WouldBlock`: refused datagrams filled the call; wait again.
+        match socket.recv(1) {
+            Ok(mut got) => {
+                if let Some(d) = got.pop() {
+                    return Ok(format!("{}@{}", String::from_utf8_lossy(&d.data), d.from));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(io_err(e)),
         }
         if timeout.ready() {
             return Err("no reply".into());

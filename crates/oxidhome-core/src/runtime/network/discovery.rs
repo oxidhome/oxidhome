@@ -36,7 +36,8 @@ const MAX_SEND: usize = 65_507;
 /// The largest IPv6 UDP payload (no jumbograms).
 const MAX_SEND_V6: usize = 65_527;
 /// Refused datagrams one `receive` discards before it returns, so a flood
-/// from a refused sender can't hold the call.
+/// from a refused sender can't hold the call. A call that reaches it
+/// before reading an allowed datagram answers `would-block`.
 const MAX_DISCARDS: usize = 256;
 /// Refused datagrams the pollable discards before it yields.
 const DISCARDS_PER_YIELD: usize = 64;
@@ -56,7 +57,8 @@ const MULTICAST_HOPS: u32 = 1;
 pub struct DiscoverySocket {
     socket: std::net::UdpSocket,
     readiness: tokio::net::UdpSocket,
-    /// Where `ready` peeks at a waiting datagram's sender.
+    /// Where `ready` peeks at a waiting datagram's sender, and
+    /// `receive` reads.
     peek_buf: Box<[u8]>,
     /// A socket error `ready` took from the system (a peek clears it),
     /// kept for the next `receive` to report.
@@ -70,6 +72,48 @@ impl DiscoverySocket {
     /// check as a `wasi:sockets` receive.
     fn admits(&self, from: SocketAddr) -> bool {
         self.policy.check_addr(Use::Udp, from, None).is_ok()
+    }
+
+    /// Up to `max` waiting datagrams the rules allow (see the WIT
+    /// `receive`). Empty only when nothing is queued: a call that
+    /// discards `max_discards` ([`MAX_DISCARDS`]) refused datagrams
+    /// before reading an allowed one answers `would-block` instead, as
+    /// more may wait behind them.
+    fn receive(&mut self, max: usize, max_discards: usize) -> Result<Vec<Datagram>, ErrorCode> {
+        if let Some(e) = self.pending_error.take() {
+            return Err(error_code(&e));
+        }
+        let mut out = Vec::new();
+        let mut discarded = 0;
+        while out.len() < max {
+            match self.socket.recv_from(&mut self.peek_buf) {
+                Ok((n, from)) if self.admits(from) => out.push(Datagram {
+                    data: self.peek_buf[..n].to_vec(),
+                    remote_address: addr_to_wit(from),
+                }),
+                // Not audited: a filter on what arrives, as for
+                // `wasi:sockets` receives.
+                Ok(_) => {
+                    discarded += 1;
+                    if discarded >= max_discards {
+                        // Not known to be drained: an empty answer would
+                        // say it is.
+                        if out.is_empty() {
+                            return Err(ErrorCode::WouldBlock);
+                        }
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if out.is_empty() => return Err(error_code(&e)),
+                // Reported by the next call.
+                Err(e) => {
+                    self.pending_error = Some(e);
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -166,7 +210,7 @@ fn list_interfaces() -> std::io::Result<Vec<LocalInterface>> {
 /// The host's interface networks for `local-networks`, reused for
 /// [`INTERFACES_TTL`]. A failed listing is reused too (as no networks),
 /// so a plugin calling in a loop neither repeats it nor floods the log.
-fn interface_networks() -> Arc<[IpNet]> {
+pub(super) fn interface_networks() -> Arc<[IpNet]> {
     static CACHE: Mutex<Option<(Instant, Arc<[IpNet]>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((at, nets)) = cache.as_ref()
@@ -330,6 +374,7 @@ impl PluginState {
 impl host_network::Host for PluginState {
     async fn local_networks(&mut self) -> Vec<LocalNetwork> {
         let interfaces = interface_networks();
+        self.network.warn_hidden_local_networks(&interfaces);
         self.network
             .local_networks(&interfaces)
             .into_iter()
@@ -473,32 +518,7 @@ impl host_network::HostDiscoverySocket for PluginState {
         max_results: u32,
     ) -> Result<Vec<Datagram>, ErrorCode> {
         let max = usize::try_from(max_results).map_or(MAX_RECEIVE, |n| n.min(MAX_RECEIVE));
-        let socket = self.discovery_socket(&this)?;
-        if let Some(e) = socket.pending_error.take() {
-            return Err(error_code(&e));
-        }
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; MAX_DATAGRAM];
-        let mut discarded = 0;
-        while out.len() < max && discarded < MAX_DISCARDS {
-            match socket.socket.recv_from(&mut buf) {
-                Ok((n, from)) if socket.admits(from) => out.push(Datagram {
-                    data: buf[..n].to_vec(),
-                    remote_address: addr_to_wit(from),
-                }),
-                // Not audited: a filter on what arrives, as for
-                // `wasi:sockets` receives.
-                Ok(_) => discarded += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if out.is_empty() => return Err(error_code(&e)),
-                // Reported by the next call.
-                Err(e) => {
-                    socket.pending_error = Some(e);
-                    break;
-                }
-            }
-        }
-        Ok(out)
+        self.discovery_socket(&this)?.receive(max, MAX_DISCARDS)
     }
 
     async fn subscribe(
@@ -593,5 +613,84 @@ mod tests {
         let (socket, _readiness) = bind(false, 0).unwrap();
         let err = socket.send_to(b"x", "255.255.255.255:9").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// A small discard bound, so the tests' floods fit any receive
+    /// buffer.
+    const BOUND: usize = 4;
+
+    /// A discovery socket on loopback that admits only `allowed`.
+    fn socket_admitting(allowed: SocketAddr) -> DiscoverySocket {
+        let rule: oxidhome_manifest::NetworkRule = format!("udp://{allowed}").parse().unwrap();
+        let policy = NetworkPolicy::new("inst-1", &[rule], None, crate::clock::Clock::system());
+        let (socket, readiness) = bind(false, 0).unwrap();
+        DiscoverySocket {
+            socket,
+            readiness,
+            peek_buf: vec![0u8; MAX_DATAGRAM].into_boxed_slice(),
+            pending_error: None,
+            ipv6: false,
+            policy: Arc::new(policy),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_receive_means_drained_even_under_a_refused_flood() {
+        let allowed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let refused = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut socket = socket_admitting(allowed.local_addr().unwrap());
+        let to = SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            socket.socket.local_addr().unwrap().port(),
+        ));
+        let flood = BOUND + 10;
+        for _ in 0..flood {
+            refused.send_to(b"no", to).unwrap();
+        }
+        allowed.send_to(b"yes", to).unwrap();
+        // Loopback delivers on send, but wait until the last one is in.
+        socket.readiness.readable().await.unwrap();
+
+        // The bound is reached before the allowed datagram: not "empty".
+        assert!(matches!(
+            socket.receive(MAX_RECEIVE, BOUND),
+            Err(ErrorCode::WouldBlock)
+        ));
+        // The readiness wait discards the rest and finds it, so the
+        // plugin is woken (or its pollable is ready) to read again.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wasmtime_wasi::p2::Pollable::ready(&mut socket),
+        )
+        .await
+        .expect("ready");
+        let got = socket.receive(MAX_RECEIVE, BOUND).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, b"yes");
+        // Now really drained.
+        assert_eq!(socket.receive(MAX_RECEIVE, BOUND).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn receive_returns_allowed_datagrams_read_before_the_bound() {
+        let allowed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let refused = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut socket = socket_admitting(allowed.local_addr().unwrap());
+        let to = SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            socket.socket.local_addr().unwrap().port(),
+        ));
+        allowed.send_to(b"first", to).unwrap();
+        for _ in 0..BOUND {
+            refused.send_to(b"no", to).unwrap();
+        }
+        allowed.send_to(b"second", to).unwrap();
+        socket.readiness.readable().await.unwrap();
+        let got = socket.receive(MAX_RECEIVE, BOUND).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, b"first");
+        let got = socket.receive(MAX_RECEIVE, BOUND).unwrap();
+        assert_eq!(got[0].data, b"second");
+        assert_eq!(socket.receive(MAX_RECEIVE, BOUND).unwrap().len(), 0);
     }
 }

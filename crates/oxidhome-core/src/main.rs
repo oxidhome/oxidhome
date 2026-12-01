@@ -1016,6 +1016,11 @@ fn format_grant_change(
             let _ = writeln!(out, "\t{tag}\t{}", printable(&rule));
         }
     }
+    // Interface networks the narrowed grant hides from `local-networks`
+    // (and subnet broadcast).
+    for net in change.network.hidden_local_networks() {
+        let _ = writeln!(out, "\thidden-local-network\t{net}");
+    }
     out
 }
 

@@ -74,6 +74,9 @@ broadcast or multicast address. On a discovery socket:
   between the check and the send itself is a race the host doesn't close.
 - Every other destination is checked as a UDP send. Datagrams from senders a UDP send couldn't reach are dropped,
   by `receive` and while the socket waits for readiness, so a flood from a refused sender never wakes the plugin.
+  `receive` drops at most 256 per call. An empty answer means nothing else was queued; a call that hits the bound
+  before reading an allowed datagram answers `would-block` instead, since one may be queued behind the rest. The
+  readiness wait has no such bound (it yields every 64), so it wakes the plugin once an allowed datagram is waiting.
   Devices answer a broadcast from their own address, so a plugin needs a rule for them too.
 - The socket binds to the unspecified address. A fixed local port needs a broadcast or multicast rule of the socket's
   family for that port, and is opened with `SO_REUSEADDR` (and `SO_REUSEPORT` where it exists) so it can share `5353` or `1900` with the
@@ -82,7 +85,10 @@ broadcast or multicast address. On a discovery socket:
 `local-networks` returns the host's interface networks that one of the grant's IP or CIDR rules covers whole, under
 the class rules above (a network mixing classes, like `172.0.0.0/11`, is covered by no CIDR), so a plugin can sweep
 its LAN without being configured with it. A rule narrower than a network lists nothing: the plugin would take the
-listed range for the whole network and broadcast to a host address. Name rules list nothing. Discovery sockets count towards the socket
+listed range for the whole network and broadcast to a host address. Name rules list nothing. When the owner narrows
+the grant below a network the request covers whole, the instance logs a warning (once) naming the networks
+`local-networks` leaves out, and the grant change answer (`hidden_local_networks`, and
+`hidden-local-network` lines from `oxidhome plugin grant`) lists them. Discovery sockets count towards the socket
 ceiling.
 
 **HTTP.** `wasi:http` never follows redirects; every hop the plugin (or the SDK client, at most 5 hops, never from

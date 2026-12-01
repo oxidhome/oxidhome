@@ -21,7 +21,13 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const PLUGIN_ID: &str = "example.net-grants";
-const REQUESTED: [&str; 2] = ["tcp://192.168.0.0/16:554", "https://api.example.com"];
+/// Loopback is on every host, so narrowing below it always hides
+/// `127.0.0.0/8` from `local-networks`.
+const REQUESTED: [&str; 3] = [
+    "tcp://192.168.0.0/16:554",
+    "https://api.example.com",
+    "udp://127.0.0.0/8:9999",
+];
 /// The operator's grant: one camera out of the requested subnet, and a
 /// rule the request doesn't cover (grants nothing).
 const GRANTED: [&str; 2] = ["tcp://192.168.1.20:554", "udp://10.0.0.0/8:53"];
@@ -530,6 +536,20 @@ fn network(granted: &[&str]) -> Value {
     json!({"requested": REQUESTED, "granted": granted, "effective": granted})
 }
 
+/// The host's interface networks `REQUESTED` covers whole and `granted`
+/// doesn't: `127.0.0.0/8`, and whatever `192.168.0.0/16` networks the
+/// host is on.
+fn hidden_local_networks(granted: &[&str]) -> Value {
+    let rules = |list: &[&str]| -> Vec<oxidhome_manifest::NetworkRule> {
+        list.iter().map(|r| r.parse().unwrap()).collect()
+    };
+    let hidden = oxidhome_core::state::NetworkGrants::new(&rules(&REQUESTED), &rules(granted))
+        .hidden_local_networks();
+    // Never a tautology: every grant the tests set leaves loopback out.
+    assert!(hidden.iter().any(|net| net == "127.0.0.0/8"), "{hidden:?}");
+    json!(hidden)
+}
+
 /// An installed plugin (grant = request), the owner and a wildcard
 /// token, and a router.
 struct Granting {
@@ -611,7 +631,13 @@ async fn the_owner_narrows_and_resets_the_grant_over_rest() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        json!({"plugin_id": PLUGIN_ID, "network": network(&CAMERA), "restarted": [], "not_restarted": []})
+        json!({
+            "plugin_id": PLUGIN_ID,
+            "network": network(&CAMERA),
+            "hidden_local_networks": hidden_local_networks(&CAMERA),
+            "restarted": [],
+            "not_restarted": [],
+        })
     );
     assert_eq!(g.listed().await, network(&CAMERA));
 
@@ -646,6 +672,8 @@ async fn the_owner_narrows_and_resets_the_grant_over_rest() {
     let (status, body) = api_status(&g.router, &g.owner, "DELETE", &uri, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["network"], expected_reset());
+    // The whole request hides nothing.
+    assert_eq!(body["hidden_local_networks"], json!([]), "{body}");
     assert_eq!(
         grant_audit_paths(&g.engine),
         [
@@ -770,6 +798,11 @@ async fn the_owner_narrows_and_resets_the_grant_over_connect() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["change"]["network"], network(&API));
+    assert_eq!(
+        body["change"]["hiddenLocalNetworks"],
+        hidden_local_networks(&API),
+        "{body}"
+    );
     let listed = api_json(
         &g.router,
         &g.owner,
@@ -887,11 +920,10 @@ async fn the_owner_narrows_and_resets_the_grant_over_mcp() {
         json!({"plugin_id": PLUGIN_ID, "rules": []}),
     )
     .await;
-    assert_eq!(
-        set["result"]["structuredContent"]["network"],
-        network(&[]),
-        "{set}"
-    );
+    let content = &set["result"]["structuredContent"];
+    let got = (&content["network"], &content["hidden_local_networks"]);
+    let want = (network(&[]), hidden_local_networks(&[]));
+    assert_eq!(got, (&want.0, &want.1), "{set}");
     let shown = call(
         &g.owner,
         &session,
@@ -1153,6 +1185,11 @@ fn the_cli_sets_and_resets_the_grant_offline() {
         stdout.contains("\teffective\ttcp://192.168.1.20:554\n"),
         "{stdout}"
     );
+    let hidden: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("\thidden-local-network\t"))
+        .collect();
+    assert_eq!(json!(hidden), hidden_local_networks(&CAMERA), "{stdout}");
 
     // Refusals: widening, a bad rule, an unknown plugin, bad usage.
     let out = cli(&["grant", PLUGIN_ID, "udp://10.0.0.0/8:53"]);

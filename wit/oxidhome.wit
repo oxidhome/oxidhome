@@ -1650,8 +1650,16 @@ interface host-network {
     send: func(data: list<u8>, remote-address: ip-socket-address) -> result<_, error-code>;
 
     /// Up to `max-results` waiting datagrams (at most 32), without
-    /// blocking; empty when none is waiting. Datagrams longer than
-    /// 65535 bytes are truncated.
+    /// blocking. Datagrams longer than 65535 bytes are truncated.
+    ///
+    /// Datagrams from senders the rules refuse are discarded unread, at
+    /// most 256 per call. An empty list (for a `max-results` above 0)
+    /// means nothing else was queued when the call returned. `would-block` means the call discarded
+    /// 256 refused datagrams before reading an allowed one, so more may
+    /// be queued behind them: call again, or wait on `subscribe`. The
+    /// pollable (and the host's readiness wakeup) discards refused
+    /// datagrams without that bound and is ready only when an allowed
+    /// one is waiting.
     receive: func(max-results: u32) -> result<list<datagram>, error-code>;
 
     /// Ready when a datagram the rules allow is waiting. The pollable is

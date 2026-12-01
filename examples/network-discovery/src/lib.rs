@@ -105,6 +105,9 @@ fn bind(ipv6: bool) -> Result<DiscoverySocket, String> {
 fn drain_socket(socket: &DiscoverySocket) -> i64 {
     let datagrams = match socket.recv(MAX_REPLIES_PER_TICK) {
         Ok(datagrams) => datagrams,
+        // Refused datagrams filled the call; the host wakes the plugin
+        // again once an allowed one is waiting.
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return 0,
         Err(e) => {
             oxidhome_sdk::tracing::warn!(error = %e, "receiving failed");
             return 0;

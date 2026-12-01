@@ -183,6 +183,17 @@ impl NetworkGrants {
             render(&self.effective),
         )
     }
+
+    /// The host's interface networks the request covers whole and the
+    /// effective rules don't, in CIDR syntax: what the narrowed grant
+    /// hides from `local-networks` and subnet broadcast (ADR-0010).
+    #[must_use]
+    pub fn hidden_local_networks(&self) -> Vec<String> {
+        crate::runtime::network::hidden_local_networks(&self.requested, &self.effective)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
 }
 
 impl InstalledPlugin {
@@ -3986,6 +3997,19 @@ wasm = "plugin.wasm"
     /// Phase 8: `network` grants narrow by containment — the operator
     /// can grant one host out of a requested range, a requested host
     /// out of a granted range, but nothing partly outside the request.
+    #[test]
+    fn a_narrowed_grant_lists_the_local_networks_it_hides() {
+        let rules = |rs: &[&str]| -> Vec<NetworkRule> {
+            rs.iter().map(|r| r.parse().expect("rule")).collect()
+        };
+        // Every host has loopback (`127.0.0.0/8`).
+        let requested = rules(&["udp://127.0.0.0/8:9999"]);
+        let narrowed = NetworkGrants::new(&requested, &rules(&["udp://127.0.0.1:9999"]));
+        assert_eq!(narrowed.hidden_local_networks(), ["127.0.0.0/8"]);
+        let whole = NetworkGrants::new(&requested, &requested);
+        assert_eq!(whole.hidden_local_networks(), Vec::<String>::new());
+    }
+
     #[test]
     fn effective_network_rules_narrow_by_containment() {
         let rules = |rs: &[&str]| -> Vec<NetworkRule> {
