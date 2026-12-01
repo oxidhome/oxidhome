@@ -1308,6 +1308,29 @@ async fn lan_certificates_are_pinned_on_first_use() {
     assert_eq!(results, vec!["ok:200:frame".to_owned()]);
 }
 
+/// An HTTP server on loopback answering `leaked` when a request carried
+/// the pin key header, `clean` otherwise.
+fn header_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind header echo");
+    let addr = listener.local_addr().expect("local addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut leaked = false;
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                leaked |= line
+                    .to_ascii_lowercase()
+                    .starts_with("oxidhome-tls-pin-key");
+                line.clear();
+            }
+            let _ = stream.write_all(http_ok(if leaked { "leaked" } else { "clean" }).as_bytes());
+        }
+    });
+    addr
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_keyed_pin_follows_the_device_across_addresses() {
     let host = TestHost::new().unwrap().with_tls_for_tests(Vec::new());
@@ -1317,10 +1340,12 @@ async fn a_keyed_pin_follows_the_device_across_addresses() {
     let first = TlsServer::start(&device, |_| http_ok("cam"));
     let moved = TlsServer::start(&device, |_| http_ok("cam"));
     let impostor = TlsServer::start(&self_signed(&["127.0.0.1"]), |_| http_ok("evil"));
-    let rules: Vec<String> = [&first, &moved, &impostor]
+    let headers = header_echo_server();
+    let mut rules: Vec<String> = [&first, &moved, &impostor]
         .iter()
         .map(|s| format!("https://127.0.0.1:{}", s.port()))
         .collect();
+    rules.push(format!("tcp://{headers}"));
     let keyed = |server: &TlsServer, key: &str| {
         format!("get-keyed {key} https://127.0.0.1:{}/", server.port())
     };
@@ -1335,6 +1360,8 @@ async fn a_keyed_pin_follows_the_device_across_addresses() {
             // Without a key the address is pinned, as before.
             format!("get https://127.0.0.1:{}/", impostor.port()),
             keyed(&first, "not.valid"),
+            // The key is for the host: it never reaches the server.
+            format!("get-keyed 8006abc http://{headers}/"),
         ],
     )
     .await;
@@ -1342,18 +1369,27 @@ async fn a_keyed_pin_follows_the_device_across_addresses() {
     assert_eq!(results[2], "err:Http(ErrorCode::TlsCertificateError)");
     assert_eq!(results[3], "ok:200:evil");
     assert!(results[4].starts_with("err:Request("), "{results:?}");
+    assert_eq!(results[5], "ok:200:clean");
     assert_eq!(
         impostor.served(),
         1,
         "the impostor got only the unkeyed request"
     );
-    wait_for_deny(
+    let row = wait_for_deny(
         &host,
         "tls",
         "cam",
         &format!("127.0.0.1:{}", impostor.port()),
     )
     .await;
+    // The refusal names the pin to reset.
+    assert!(
+        row.domain_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("pin key:8006abc refuses sha256 ")),
+        "{:?}",
+        row.domain_error
+    );
 
     let pins = host
         .engine()

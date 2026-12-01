@@ -350,11 +350,18 @@ pub(super) type TlsStream = tokio_rustls::client::TlsStream<tokio::net::TcpStrea
 /// failing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(super) enum PinDenial {
+    // The pin and the certificate seen come first: audit rows keep only
+    // the first 128 bytes.
     #[error(
-        "the certificate (sha256 {seen}) differs from the one pinned on first use (sha256 \
-         {pinned}); reset the pin if the device's certificate changed"
+        "pin {pin} refuses sha256 {seen} (pinned sha256 {pinned}); reset the pin if the \
+         device's certificate changed"
     )]
-    Mismatch { seen: String, pinned: String },
+    Mismatch {
+        seen: String,
+        pinned: String,
+        /// [`PinKey::target`]: what the operator resets.
+        pin: String,
+    },
     #[error("the instance or host holds the most TLS pins it may; reset unused pins")]
     Full,
     #[error("storing the certificate pin failed")]
@@ -405,6 +412,7 @@ pub(super) async fn connect(
         host: crate::state::tls_pins::normalize_host(host),
         port,
     });
+    let pin = key.target();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&client.provider))
         .with_safe_default_protocol_versions()
         .map_err(|_| Error::TlsProtocolError)?
@@ -426,6 +434,7 @@ pub(super) async fn connect(
                     Ok(Connected::Refused(PinDenial::Mismatch {
                         seen: seen.to_hex(),
                         pinned: pinned.to_hex(),
+                        pin,
                     }))
                 }
                 _ => Err(tls_error(&err)),
@@ -445,6 +454,7 @@ pub(super) async fn connect(
                 Some(pinned) if pinned != seen => Ok(Connected::Refused(PinDenial::Mismatch {
                     seen: seen.to_hex(),
                     pinned: pinned.to_hex(),
+                    pin,
                 })),
                 _ => Ok(Connected::Stream(Box::new(tls))),
             }
@@ -452,7 +462,14 @@ pub(super) async fn connect(
         Some(Trust::FirstUse(seen)) => {
             let pins = Arc::clone(&client.pins);
             let (policy, target) = (Arc::clone(policy), target.to_owned());
+            // A keyed pin's audit row names its key too.
+            let audited = if key.is_keyed() {
+                format!("{target}/{pin}")
+            } else {
+                target.clone()
+            };
             let installation = policy.installation_uuid().to_owned();
+            let logged_pin = pin.clone();
             // The audit row's caller: task-locals don't reach the
             // blocking thread.
             let ctx = crate::auth::invocation::current();
@@ -464,12 +481,12 @@ pub(super) async fn connect(
                     tracing::warn!(
                         target: "host.network",
                         instance_id = %key.instance_id,
-                        host = %key.host,
-                        port = key.port,
+                        url = %target,
+                        pin = %logged_pin,
                         sha256 = %seen.to_hex(),
                         "trusting a certificate the system roots don't vouch for, on first use",
                     );
-                    let audit = || policy.audit_pinned(&target, seen);
+                    let audit = || policy.audit_pinned(&audited, seen);
                     match ctx {
                         Some(ctx) => crate::auth::invocation::CURRENT.sync_scope(ctx, audit),
                         None => audit(),
@@ -479,7 +496,7 @@ pub(super) async fn connect(
             })
             .await
             .map_err(|_| Error::InternalError(Some("pin check failed".into())))?;
-            Ok(first_use_outcome(check, seen, tls))
+            Ok(first_use_outcome(check, seen, pin, tls))
         }
         // rustls always verifies the certificate before completing.
         None => Err(Error::TlsCertificateError),
@@ -490,6 +507,7 @@ pub(super) async fn connect(
 fn first_use_outcome(
     check: Result<PinCheck, rusqlite::Error>,
     seen: Fingerprint,
+    pin: String,
     tls: TlsStream,
 ) -> Connected {
     match check {
@@ -497,6 +515,7 @@ fn first_use_outcome(
         Ok(PinCheck::Mismatch(pinned)) => Connected::Refused(PinDenial::Mismatch {
             seen: seen.to_hex(),
             pinned: pinned.to_hex(),
+            pin,
         }),
         Ok(PinCheck::Full) => Connected::Refused(PinDenial::Full),
         Ok(PinCheck::Retired) => Connected::Refused(PinDenial::Retired),

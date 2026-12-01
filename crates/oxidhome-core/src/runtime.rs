@@ -1734,13 +1734,12 @@ fn purge_tls_pins_audited(
             actor_kind: actor_kind.clone(),
             method: state_read::NETWORK_AUDIT_METHOD.to_owned(),
             path: format!(
-                "net.tls_pin_purge/{}/{}/{}:{}/sha256:{}",
+                "net.tls_pin_purge/{}/{}/{}/sha256:{}",
                 invocation::audit_cap(uuid),
                 invocation::audit_cap(&pin.key.instance_id),
                 // Whole: pins bound hosts to a DNS name's length, and a
                 // cut name could match another pin's.
-                pin.key.host,
-                pin.key.port,
+                pin.key.target(),
                 pin.fingerprint.to_hex()
             ),
             status: 0,

@@ -819,7 +819,7 @@ fn run_device() -> anyhow::Result<()> {
 const TLS_PIN_USAGE: &str = "usage: oxidhome tls-pin list [<instance>]\n       \
      oxidhome tls-pin reset [--instance] <instance> [<host> [<port>]]\n       \
      oxidhome tls-pin reset --all\n\
-     (a pin keyed by device: <host> is key:<key>, as listed)\n\
+     (a pin keyed by device is listed and reset as <host> key:<key>)\n\
      (scripts: use --instance, which takes any instance id literally)";
 
 /// `oxidhome tls-pin` arguments: whether to reset, and what. `None`
@@ -886,10 +886,9 @@ fn run_tls_pin() -> anyhow::Result<()> {
     }
     for pin in pins {
         println!(
-            "{}\t{}:{}\tsha256:{}\tpinned_ms={}\tinstallation={}",
+            "{}\t{}\tsha256:{}\tpinned_ms={}\tinstallation={}",
             pin.key.instance_id,
-            pin.key.host,
-            pin.key.port,
+            pin.key.target(),
             pin.fingerprint.to_hex(),
             pin.pinned_ms,
             pin.installation_uuid

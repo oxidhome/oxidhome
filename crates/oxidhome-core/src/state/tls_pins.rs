@@ -114,6 +114,25 @@ impl PinKey {
             port: 0,
         })
     }
+
+    /// Whether the request keyed this pin ([`Self::keyed`]).
+    #[must_use]
+    pub fn is_keyed(&self) -> bool {
+        self.host.starts_with(KEYED_HOST_PREFIX)
+    }
+
+    /// What the pin is for, as operators see it: `<host>:<port>`, or
+    /// `key:<key>` for a keyed pin. Nothing follows a key with `:`, so
+    /// the audit scrubber never reads a plugin-chosen key such as
+    /// `secret` as the name of a `key: value` pair.
+    #[must_use]
+    pub fn target(&self) -> String {
+        if self.is_keyed() {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
 }
 
 /// One pin.
@@ -785,6 +804,10 @@ mod tests {
         let k = PinKey::keyed("cam", "8006ABcd_01-x").unwrap();
         assert_eq!(k.host, "key:8006abcd_01-x");
         assert_eq!(k.port, 0);
+        assert!(k.is_keyed());
+        assert_eq!(k.target(), "key:8006abcd_01-x");
+        assert_eq!(key("cam", "cam.lan", 443).target(), "cam.lan:443");
+        assert!(!key("cam", "cam.lan", 443).is_keyed());
         // An operator's filter names it as listed, in any case.
         let filter = PinFilter {
             instance_id: Some("cam".into()),
