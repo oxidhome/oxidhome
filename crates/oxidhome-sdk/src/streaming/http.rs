@@ -83,7 +83,10 @@
 //!   roots. A local device (a private, link-local or loopback address)
 //!   with a self-signed certificate is trusted on first use: the host pins the
 //!   certificate it sees first and refuses any other until the operator
-//!   resets the pin.
+//!   resets the pin. The pin is for the request's host and port unless
+//!   [`Request::tls_pin_key`] names the device: then it follows the device
+//!   to whatever address it has, and a device that answers at another
+//!   address with another certificate is refused.
 
 use std::time::{Duration, Instant};
 
@@ -127,6 +130,12 @@ pub const FORBIDDEN_HEADERS: [&str; 9] = [
     "host",
     "http2-settings",
 ];
+/// The request header carrying [`Request::tls_pin_key`]. The host takes
+/// it out before sending; raw `wasi:http` requests may set it too (once).
+/// [`Request::header`] drops it.
+pub const PIN_KEY_HEADER: &str = "oxidhome-tls-pin-key";
+/// Longest [`Request::tls_pin_key`], in bytes.
+pub const MAX_PIN_KEY_LEN: usize = 64;
 /// Largest write `wasi:io` takes at once.
 const WRITE_CHUNK: usize = 4096;
 /// Largest read asked of the response stream at once.
@@ -411,6 +420,8 @@ pub struct Request {
     max_redirects: u8,
     /// Header names a `connection` header nominated as hop-by-hop.
     connection_options: Vec<String>,
+    /// [`Request::tls_pin_key`].
+    pin_key: Option<String>,
 }
 
 impl Request {
@@ -427,6 +438,7 @@ impl Request {
             max_body: DEFAULT_MAX_BODY,
             max_redirects: MAX_REDIRECTS,
             connection_options: Vec::new(),
+            pin_key: None,
         }
     }
 
@@ -455,7 +467,8 @@ impl Request {
     }
 
     /// Add a header (names are case-insensitive; repeats are kept).
-    /// [`FORBIDDEN_HEADERS`], `content-length` and `te` are dropped, and
+    /// [`FORBIDDEN_HEADERS`], `content-length`, `te` and
+    /// [`PIN_KEY_HEADER`] (set by [`Request::tls_pin_key`]) are dropped, and
     /// so are the headers a `connection` header names (before or after
     /// it), which belong to the connection they were captured on.
     #[must_use]
@@ -471,7 +484,7 @@ impl Request {
             return self;
         }
         // `te` too: it needs a `connection: te`, which is dropped.
-        if !matches!(name.as_str(), "content-length" | "te")
+        if !matches!(name.as_str(), "content-length" | "te" | PIN_KEY_HEADER)
             && !FORBIDDEN_HEADERS.contains(&name.as_str())
             && !self.connection_options.contains(&name)
         {
@@ -513,6 +526,21 @@ impl Request {
     #[must_use]
     pub fn total_timeout(mut self, limit: Duration) -> Self {
         self.total_timeout = limit;
+        self
+    }
+
+    /// Pin a self-signed LAN device's certificate by `key`, a stable
+    /// device identity (a serial number or device id), instead of by the
+    /// request's host and port. The first certificate seen for the key is
+    /// pinned; a different one is then refused (`TLS-certificate-error`)
+    /// at any address until the operator resets the pin (its host is
+    /// listed as `key:<key>`). Keys are 1 to [`MAX_PIN_KEY_LEN`] ASCII
+    /// letters, digits, `-` or `_`, compared without case, and belong to
+    /// this instance; another fails the request with [`Error::Request`].
+    /// A redirect to another origin drops the key.
+    #[must_use]
+    pub fn tls_pin_key(mut self, key: impl Into<String>) -> Self {
+        self.pin_key = Some(key.into());
         self
     }
 
@@ -666,6 +694,8 @@ impl Request {
         if !from.same_origin(to) {
             self.headers
                 .retain(|(name, _)| !CREDENTIAL_HEADERS.contains(&name.as_str()));
+            // The device the key names is at the origin left behind.
+            self.pin_key = None;
         }
         self.url = to.to_string();
     }
@@ -680,6 +710,21 @@ impl Request {
                      {MAX_HEADER_BYTES} bytes of headers)"
                 ))
             })?;
+        }
+        if let Some(key) = &self.pin_key {
+            let valid = !key.is_empty()
+                && key.len() <= MAX_PIN_KEY_LEN
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !valid {
+                return Err(Error::Request(format!(
+                    "invalid TLS pin key (1 to {MAX_PIN_KEY_LEN} ASCII letters, digits, `-` or `_`)"
+                )));
+            }
+            headers
+                .append(PIN_KEY_HEADER, key.as_bytes())
+                .map_err(|e| Error::Request(format!("{PIN_KEY_HEADER}: {e:?}")))?;
         }
         // An empty POST / PUT / PATCH still says so: some servers refuse a
         // chunked request without a length (`411`).
@@ -1213,6 +1258,7 @@ impl std::fmt::Debug for Request {
             .field("total_timeout", &self.total_timeout)
             .field("max_body", &self.max_body)
             .field("max_redirects", &self.max_redirects)
+            .field("pin_key", &self.pin_key)
             // Not `connection_options`: they come from a header value.
             .finish_non_exhaustive()
     }
@@ -1649,12 +1695,16 @@ mod tests {
         assert_eq!(r.body, Vec::<u8>::new());
         assert_eq!(r.headers.len(), 1, "{:?}", r.headers);
 
-        let mut r = post();
+        let mut r = post().tls_pin_key("dev");
         r.follow(307, &from, &other);
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.body, b"hi");
         assert!(r.headers.iter().all(|(n, _)| n != "authorization"));
         assert_eq!(r.url, "https://b.example/y");
+        assert_eq!(r.pin_key, None);
+        let mut r = post().tls_pin_key("dev");
+        r.follow(307, &from, &same);
+        assert_eq!(r.pin_key.as_deref(), Some("dev"));
 
         let mut r = Request::new(Method::Head, "https://a.example/x");
         r.follow(302, &from, &same);
@@ -1683,6 +1733,7 @@ mod tests {
             .header("X-Before", "1")
             .header("Connection", "X-Before, x-after, token=s3cret")
             .header("X-After", "2")
+            .header("Oxidhome-TLS-Pin-Key", "spoofed")
             .header("Authorization", "Basic x");
         let names: Vec<&str> = request.headers.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["authorization"]);

@@ -271,6 +271,16 @@ fn run(op: &str) -> Result<String, String> {
             .send()
             .map(|r| format!("{}:{}", r.status(), String::from_utf8_lossy(r.body())))
             .map_err(|e| format!("{e:?}")),
+        // `get-keyed <pin key> <url>`: GET with the TLS pin keyed by device.
+        "get-keyed" => {
+            let (key, url) = arg.split_once(' ').ok_or("get-keyed <key> <url>")?;
+            Request::get(url)
+                .tls_pin_key(key)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .map(|r| format!("{}:{}", r.status(), String::from_utf8_lossy(r.body())))
+                .map_err(|e| format!("{e:?}"))
+        }
         // `post <bytes> <url>`: upload that many bytes.
         "post" => {
             let (len, url) = arg.split_once(' ').ok_or("post <bytes> <url>")?;

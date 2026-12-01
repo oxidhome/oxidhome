@@ -1309,6 +1309,87 @@ async fn lan_certificates_are_pinned_on_first_use() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_pin_follows_the_device_across_addresses() {
+    let host = TestHost::new().unwrap().with_tls_for_tests(Vec::new());
+    let device = self_signed(&["127.0.0.1"]);
+    // The same device at two addresses (here two ports: a keyed pin has
+    // none), and an impostor answering with its id at a third.
+    let first = TlsServer::start(&device, |_| http_ok("cam"));
+    let moved = TlsServer::start(&device, |_| http_ok("cam"));
+    let impostor = TlsServer::start(&self_signed(&["127.0.0.1"]), |_| http_ok("evil"));
+    let rules: Vec<String> = [&first, &moved, &impostor]
+        .iter()
+        .map(|s| format!("https://127.0.0.1:{}", s.port()))
+        .collect();
+    let keyed = |server: &TlsServer, key: &str| {
+        format!("get-keyed {key} https://127.0.0.1:{}/", server.port())
+    };
+    let results = probe(
+        &host,
+        "cam",
+        &rules,
+        &[
+            keyed(&first, "8006ABC"),
+            keyed(&moved, "8006abc"),
+            keyed(&impostor, "8006ABC"),
+            // Without a key the address is pinned, as before.
+            format!("get https://127.0.0.1:{}/", impostor.port()),
+            keyed(&first, "not.valid"),
+        ],
+    )
+    .await;
+    assert_eq!(results[..2], ["ok:200:cam", "ok:200:cam"]);
+    assert_eq!(results[2], "err:Http(ErrorCode::TlsCertificateError)");
+    assert_eq!(results[3], "ok:200:evil");
+    assert!(results[4].starts_with("err:Request("), "{results:?}");
+    assert_eq!(
+        impostor.served(),
+        1,
+        "the impostor got only the unkeyed request"
+    );
+    wait_for_deny(
+        &host,
+        "tls",
+        "cam",
+        &format!("127.0.0.1:{}", impostor.port()),
+    )
+    .await;
+
+    let pins = host
+        .engine()
+        .tls_pins()
+        .list(&oxidhome_core::state::PinFilter::default());
+    let keys: Vec<(&str, u16)> = pins
+        .iter()
+        .map(|p| (p.key.host.as_str(), p.key.port))
+        .collect();
+    assert_eq!(keys, [("127.0.0.1", impostor.port()), ("key:8006abc", 0)]);
+    assert_eq!(
+        pins[1].fingerprint,
+        oxidhome_core::state::Fingerprint::of_der(&device.der)
+    );
+
+    // The operator resets the keyed pin by its listed host; the next
+    // request pins again.
+    let removed = host
+        .engine()
+        .tls_pins()
+        .reset(
+            &oxidhome_core::state::PinFilter {
+                instance_id: Some("cam".into()),
+                host: Some("key:8006ABC".into()),
+                port: None,
+            }
+            .validated()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(removed.len(), 1);
+    let results = probe(&host, "cam", &rules, &[keyed(&impostor, "8006abc")]).await;
+    assert_eq!(results, ["ok:200:evil"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_sdk_client_follows_redirects_without_downgrading() {
     let (ca, leaf) = ca_and_leaf();
     let host = TestHost::new().unwrap().with_tls_for_tests(vec![ca]);

@@ -8,11 +8,15 @@
 //! and its leaf certificate's SHA-256 recorded here, keyed by
 //! `(instance, host, port)` as the request named them and by the plugin
 //! installation the instance runs (an instance id another plugin reuses
-//! never inherits a pin). Later requests to
+//! never inherits a pin). A request may instead name a pin key (a
+//! device id, [`PinKey::keyed`]): the pin is then `(instance, key)`,
+//! stored as host `key:<key>` and port 0, and follows the device to any
+//! address. Later requests to
 //! the same key must present the same certificate; anything else is
 //! refused (`TLS-certificate-error`) and audited. The operator resets a
 //! pin (`oxidhome tls-pin reset`, `DELETE /api/v1/network/tls-pins`, the
-//! Connect `ResetTlsPins`) when a device's certificate legitimately
+//! Connect `ResetTlsPins`; a keyed pin by its host `key:<key>`) when a
+//! device's certificate legitimately
 //! changes; the next request pins again. Each pin records the plugin
 //! installation whose instance made it, and uninstalling that plugin
 //! deletes its pins ([`TlsPinStore::purge_installation`]).
@@ -36,6 +40,13 @@ pub const MAX_PINS_PER_INSTANCE: usize = 256;
 pub const MAX_PINS_TOTAL: usize = 4096;
 /// Longest host a pin may name, in bytes (a DNS name or an IP literal).
 const MAX_HOST_LEN: usize = 253;
+/// Longest pin key a request may name, in bytes. The SDK copies it as
+/// `streaming::http::MAX_PIN_KEY_LEN`; a unit test keeps the two equal.
+pub const MAX_PIN_KEY_LEN: usize = 64;
+/// The host of a keyed pin is this prefix and the key. A request's host
+/// never has a `:` but in an IPv6 literal, which is stored as hex digits,
+/// colons and dots, so a keyed pin never shares a key with an address.
+const KEYED_HOST_PREFIX: &str = "key:";
 
 /// Which certificate a key is pinned to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -71,16 +82,38 @@ impl Fingerprint {
     }
 }
 
-/// `(instance, host, port)`.
+/// `(instance, host, port)`, or `(instance, key:<key>, 0)` for a pin the
+/// request keyed ([`PinKey::keyed`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PinKey {
     /// Instance id.
     pub instance_id: String,
     /// Host as the request named it, lowercase, without a trailing dot
-    /// (or an IP literal without brackets).
+    /// (or an IP literal without brackets); `key:<key>` for a keyed pin.
     pub host: String,
-    /// Port.
+    /// Port; 0 for a keyed pin.
     pub port: u16,
+}
+
+impl PinKey {
+    /// The pin the instance `instance_id` names `key` (a device id, so
+    /// the pin follows the device to any address): 1 to
+    /// [`MAX_PIN_KEY_LEN`] ASCII letters, digits, `-` or `_`, compared
+    /// without case. Namespaced like every pin, by instance and plugin
+    /// installation. `None` for a key outside that.
+    #[must_use]
+    pub fn keyed(instance_id: &str, key: &str) -> Option<Self> {
+        let valid = !key.is_empty()
+            && key.len() <= MAX_PIN_KEY_LEN
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        valid.then(|| Self {
+            instance_id: instance_id.to_owned(),
+            host: format!("{KEYED_HOST_PREFIX}{}", key.to_ascii_lowercase()),
+            port: 0,
+        })
+    }
 }
 
 /// One pin.
@@ -745,6 +778,36 @@ mod tests {
         let left = TlsPinStore::open(db).unwrap().list(&PinFilter::default());
         assert_eq!(left.len(), 2);
         assert!(left.iter().all(|p| p.installation_uuid == "other"));
+    }
+
+    #[test]
+    fn keyed_pins_are_bounded_and_never_an_address() {
+        let k = PinKey::keyed("cam", "8006ABcd_01-x").unwrap();
+        assert_eq!(k.host, "key:8006abcd_01-x");
+        assert_eq!(k.port, 0);
+        // An operator's filter names it as listed, in any case.
+        let filter = PinFilter {
+            instance_id: Some("cam".into()),
+            host: Some("KEY:8006ABCD_01-X".into()),
+            port: None,
+        }
+        .validated()
+        .unwrap();
+        assert!(filter.matches(&k));
+        assert!(PinKey::keyed("cam", &"a".repeat(MAX_PIN_KEY_LEN)).is_some());
+        for bad in [
+            "",
+            &"a".repeat(MAX_PIN_KEY_LEN + 1),
+            "a.b",
+            "a:b",
+            "a b",
+            "a/b",
+            "é",
+        ] {
+            assert!(PinKey::keyed("cam", bad).is_none(), "{bad:?}");
+        }
+        // No request host is stored with the prefix.
+        assert!(!normalize_host("[::1]").starts_with(KEYED_HOST_PREFIX));
     }
 
     #[test]

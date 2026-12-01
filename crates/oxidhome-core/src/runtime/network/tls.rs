@@ -13,8 +13,9 @@
 //!   CA the roots don't know is refused; for an IP-literal request the
 //!   name alone isn't checked), the handshake still proves the
 //!   server holds the leaf certificate's key, and the leaf's SHA-256 is
-//!   checked against the instance's pin for `(host, port)` in the
-//!   [`TlsPinStore`]: no pin pins it, the same certificate passes, any
+//!   checked against the instance's pin for `(host, port)`, or for the
+//!   pin key the request named (a device id, whatever its address), in
+//!   the [`TlsPinStore`]: no pin pins it, the same certificate passes, any
 //!   other is refused and audited. Public addresses, and NAT64 addresses
 //!   (which may translate to public servers), never get this. A pinned
 //!   key also refuses a different certificate the roots do vouch for,
@@ -215,7 +216,8 @@ impl Verifier {
     /// is refused even when the server sends that CA, since an anchor's
     /// own CA constraints are never checked. For an IP-literal request
     /// the name alone is not checked: devices addressed by IP rarely
-    /// carry it, and the pin binds the leaf to that address and port.
+    /// carry it, and the pin binds the leaf to that address and port (or
+    /// to the pin key the request named).
     fn verify_self_signed(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -371,8 +373,10 @@ pub(super) enum Connected {
 
 /// TLS handshake with the server on `stream` (connected to `peer`) for
 /// `host:port` as the request named it (`target`), for `policy`'s
-/// instance. A new pin is logged and audited here, even when the
-/// request is abandoned meanwhile.
+/// instance, checking the certificate against the pin `keyed` (the key
+/// the request named) or, without one, `host:port`'s. A new pin is
+/// logged and audited here, even when the request is abandoned meanwhile.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn connect(
     client: &TlsClient,
     policy: &Arc<NetworkPolicy>,
@@ -381,6 +385,7 @@ pub(super) async fn connect(
     peer: SocketAddr,
     host: &str,
     port: u16,
+    keyed: Option<PinKey>,
 ) -> Result<Connected, Error> {
     let server_name = match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ServerName::IpAddress(ip.into()),
@@ -395,11 +400,11 @@ pub(super) async fn connect(
         trust: Mutex::new(None),
         seen: Mutex::new(None),
     });
-    let key = PinKey {
+    let key = keyed.unwrap_or_else(|| PinKey {
         instance_id: policy.instance_id().to_owned(),
         host: crate::state::tls_pins::normalize_host(host),
         port,
-    };
+    });
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&client.provider))
         .with_safe_default_protocol_versions()
         .map_err(|_| Error::TlsProtocolError)?
