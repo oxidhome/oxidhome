@@ -26,8 +26,6 @@
 #[path = "support.rs"]
 mod support;
 
-use std::path::PathBuf;
-
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_core::state::{LogLevel, LogQuery};
 use oxidhome_core::{Engine, PluginInstance};
@@ -40,7 +38,7 @@ async fn plugin_logs_survive_host_restart() {
         .join("examples")
         .join("simulated-switch");
 
-    let state_dir = tempdir();
+    let state_dir = support::tempdir("log-trace");
 
     let device_id: String;
     let instance_id: String;
@@ -173,38 +171,6 @@ async fn plugin_logs_survive_host_restart() {
     assert_eq!(ready.instance_id.as_deref(), Some(instance_id.as_str()));
 }
 
-// ── tempdir helper ──────────────────────────────────────────────────
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn tempdir() -> TempDir {
-    let base = std::env::temp_dir();
-    let name = format!(
-        "oxidhome-log-trace-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let path = base.join(name);
-    std::fs::create_dir_all(&path).expect("mk tempdir");
-    TempDir { path }
-}
-
 /// H6: running a supervised command under an invocation context must
 /// not change the persisted span path — `span_path_prefix=plugin.`
 /// queries (advertised by MCP `logs.query`) still find the plugin's
@@ -217,7 +183,7 @@ async fn supervised_invocation_keeps_plugin_span_path_prefix() {
     let plugin_dir = support::workspace_root()
         .join("examples")
         .join("simulated-switch");
-    let state_dir = tempdir();
+    let state_dir = support::tempdir("log-trace");
     let engine = Engine::with_state_dir(state_dir.path()).expect("engine");
     let subscriber = tracing_subscriber::registry().with(engine.log_store().layer());
     let _guard = tracing::subscriber::set_default(subscriber);

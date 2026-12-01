@@ -20,8 +20,6 @@
 #[path = "support.rs"]
 mod support;
 
-use std::path::PathBuf;
-
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::events::EventPayload;
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::types::Value;
@@ -36,7 +34,7 @@ async fn state_changed_event_survives_host_restart() {
         .join("examples")
         .join("simulated-switch");
 
-    let state_dir = tempdir();
+    let state_dir = support::tempdir("event-history");
 
     let device_id: String;
     let plugin_id: String;
@@ -133,39 +131,4 @@ async fn state_changed_event_survives_host_restart() {
         "first toggle should flip state to true, got {:?}",
         state_field.value,
     );
-}
-
-// ── tempdir helper ──────────────────────────────────────────────────
-//
-// Same shape as `tests/storage_persistence.rs` — kept local so the
-// test crate doesn't pick up an external dep.
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn tempdir() -> TempDir {
-    let base = std::env::temp_dir();
-    let name = format!(
-        "oxidhome-event-history-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let path = base.join(name);
-    std::fs::create_dir_all(&path).expect("mk tempdir");
-    TempDir { path }
 }
