@@ -676,7 +676,8 @@ pub struct TlsPin {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub instance_id: ::buffa::alloc::string::String,
-    /// Host as the request named it (lowercase DNS name or IP literal).
+    /// Host as the request named it (lowercase DNS name or IP literal), or
+    /// `key:<key>` for a pin the request keyed by device.
     ///
     /// Field 2: `host`
     #[serde(
@@ -685,7 +686,7 @@ pub struct TlsPin {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub host: ::buffa::alloc::string::String,
-    /// Port.
+    /// Port; 0 for a keyed pin.
     ///
     /// Field 3: `port`
     #[serde(

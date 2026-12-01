@@ -99,11 +99,13 @@ host the request named. The network rule check runs before the connection is mad
 **Self-signed LAN devices are trusted on first use.** When the connected address is private, link-local or loopback
 (a co-located bridge is no different from a LAN device) and the certificate is self-signed with no other fault
 (a leaf from a CA the roots don't know is refused even when the server sends that CA), the handshake must still prove the server holds the leaf certificate's key, and the leaf's SHA-256
-is checked against the host-held pin for `(instance, host, port)`: no pin pins it (logged and audited), the same
+is checked against the host-held pin for `(instance, host, port)`, or for `(instance, key)` when the request names a
+pin key (a device id, in a reserved header the host takes out before sending), so a device that changes address
+keeps its pin and an impostor at another address is refused: no pin pins it (logged and audited), the same
 certificate passes, a different one is refused and audited, even one the roots vouch for. Any other certificate
 fault (expired, issued for another name, not for server use, a key a system root has) is refused, never pinned.
 When the request names an IP literal (v4 or v6), the certificate's name alone is not checked: devices addressed by
-IP rarely carry that address in their certificate, and the pin binds the leaf to that address and port; every other
+IP rarely carry that address in their certificate, and the pin binds the leaf to that address and port (or key); every other
 check stays. A request by hostname keeps the name check. Public addresses, and NAT64
 addresses (`64:ff9b::/96`, `64:ff9b:1::/48`, which may translate to public servers), never get this. Pins are bounded
 (256 per instance, 4096 in all), survive restarts, and belong to the plugin installation whose instance made them

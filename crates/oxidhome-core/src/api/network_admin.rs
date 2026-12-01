@@ -36,9 +36,9 @@ pub const AUDIT_PATH_RESET_TLS_PINS: &str = "cli.network.reset_tls_pins";
 pub struct TlsPinView {
     /// Instance that made the request.
     pub instance_id: String,
-    /// Host as the request named it.
+    /// Host as the request named it, or `key:<key>` for a keyed pin.
     pub host: String,
-    /// Port.
+    /// Port; 0 for a keyed pin.
     pub port: u16,
     /// SHA-256 of the pinned leaf certificate, lowercase hex.
     pub sha256: String,

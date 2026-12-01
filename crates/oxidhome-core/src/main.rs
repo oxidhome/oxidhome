@@ -38,7 +38,8 @@
 //! - **`tls-pin list [<instance>]` / `tls-pin reset <instance> [<host>
 //!   [<port>]]` / `tls-pin reset --all` (Phase 8.2)** — offline: list or
 //!   forget the certificates streaming instances trusted on first use for
-//!   LAN devices; the next request to a reset device pins again.
+//!   LAN devices; the next request to a reset device pins again. A pin
+//!   the plugin keyed by device is reset by its listed host `key:<key>`.
 //! - **`plugin list` (Phase 8.5)** — offline: the installed plugins
 //!   with their network rules (requested, granted, effective), read
 //!   without touching the registry.
@@ -818,6 +819,7 @@ fn run_device() -> anyhow::Result<()> {
 const TLS_PIN_USAGE: &str = "usage: oxidhome tls-pin list [<instance>]\n       \
      oxidhome tls-pin reset [--instance] <instance> [<host> [<port>]]\n       \
      oxidhome tls-pin reset --all\n\
+     (a pin keyed by device is listed and reset as <host> key:<key>)\n\
      (scripts: use --instance, which takes any instance id literally)";
 
 /// `oxidhome tls-pin` arguments: whether to reset, and what. `None`
@@ -884,10 +886,9 @@ fn run_tls_pin() -> anyhow::Result<()> {
     }
     for pin in pins {
         println!(
-            "{}\t{}:{}\tsha256:{}\tpinned_ms={}\tinstallation={}",
+            "{}\t{}\tsha256:{}\tpinned_ms={}\tinstallation={}",
             pin.key.instance_id,
-            pin.key.host,
-            pin.key.port,
+            pin.key.target(),
             pin.fingerprint.to_hex(),
             pin.pinned_ms,
             pin.installation_uuid

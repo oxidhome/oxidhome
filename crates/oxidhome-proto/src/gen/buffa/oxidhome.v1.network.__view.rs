@@ -1164,11 +1164,12 @@ pub struct TlsPinView<'a> {
     ///
     /// Field 1: `instance_id`
     pub instance_id: &'a str,
-    /// Host as the request named it (lowercase DNS name or IP literal).
+    /// Host as the request named it (lowercase DNS name or IP literal), or
+    /// `key:<key>` for a pin the request keyed by device.
     ///
     /// Field 2: `host`
     pub host: &'a str,
-    /// Port.
+    /// Port; 0 for a keyed pin.
     ///
     /// Field 3: `port`
     pub port: u32,
@@ -1483,14 +1484,15 @@ impl TlsPinOwnedView {
     pub fn instance_id(&self) -> &'_ str {
         self.0.reborrow().instance_id
     }
-    /// Host as the request named it (lowercase DNS name or IP literal).
+    /// Host as the request named it (lowercase DNS name or IP literal), or
+    /// `key:<key>` for a pin the request keyed by device.
     ///
     /// Field 2: `host`
     #[must_use]
     pub fn host(&self) -> &'_ str {
         self.0.reborrow().host
     }
-    /// Port.
+    /// Port; 0 for a keyed pin.
     ///
     /// Field 3: `port`
     #[must_use]

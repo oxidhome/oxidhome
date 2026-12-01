@@ -45,9 +45,10 @@ message ResetTlsPinsResponse {
 message TlsPin {
   // Instance that made the request.
   string instance_id = 1;
-  // Host as the request named it (lowercase DNS name or IP literal).
+  // Host as the request named it (lowercase DNS name or IP literal), or
+  // `key:<key>` for a pin the request keyed by device.
   string host = 2;
-  // Port.
+  // Port; 0 for a keyed pin.
   uint32 port = 3;
   // SHA-256 of the pinned leaf certificate, lowercase hex.
   string sha256 = 4;

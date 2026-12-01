@@ -193,7 +193,8 @@ pub(super) fn list_resources() -> Vec<Resource> {
             .with_description(
                 "JSON `{pins: [...]}`: the certificates streaming plugins trusted on \
                  first use for LAN devices — `instance_id`, `host`, `port`, `sha256` \
-                 (leaf certificate, lowercase hex), `pinned_ms`, `installation_uuid`. Read-only; the owner \
+                 (leaf certificate, lowercase hex), `pinned_ms`, `installation_uuid`; a pin the \
+                 plugin keyed by device has `host` `key:<key>` and `port` 0. Read-only; the owner \
                  resets pins with `oxidhome tls-pin reset` or \
                  `DELETE /api/v1/network/tls-pins`. Mirrors `GET /api/v1/network/tls-pins`.",
             )

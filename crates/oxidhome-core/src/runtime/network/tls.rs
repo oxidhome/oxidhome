@@ -13,8 +13,9 @@
 //!   CA the roots don't know is refused; for an IP-literal request the
 //!   name alone isn't checked), the handshake still proves the
 //!   server holds the leaf certificate's key, and the leaf's SHA-256 is
-//!   checked against the instance's pin for `(host, port)` in the
-//!   [`TlsPinStore`]: no pin pins it, the same certificate passes, any
+//!   checked against the instance's pin for `(host, port)`, or for the
+//!   pin key the request named (a device id, whatever its address), in
+//!   the [`TlsPinStore`]: no pin pins it, the same certificate passes, any
 //!   other is refused and audited. Public addresses, and NAT64 addresses
 //!   (which may translate to public servers), never get this. A pinned
 //!   key also refuses a different certificate the roots do vouch for,
@@ -215,7 +216,8 @@ impl Verifier {
     /// is refused even when the server sends that CA, since an anchor's
     /// own CA constraints are never checked. For an IP-literal request
     /// the name alone is not checked: devices addressed by IP rarely
-    /// carry it, and the pin binds the leaf to that address and port.
+    /// carry it, and the pin binds the leaf to that address and port (or
+    /// to the pin key the request named).
     fn verify_self_signed(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -348,11 +350,19 @@ pub(super) type TlsStream = tokio_rustls::client::TlsStream<tokio::net::TcpStrea
 /// failing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(super) enum PinDenial {
+    // The pin comes first: audit rows keep only the first 128 bytes, which
+    // always hold a keyed pin whole (the sha256 seen may be cut after a
+    // long key or host).
     #[error(
-        "the certificate (sha256 {seen}) differs from the one pinned on first use (sha256 \
-         {pinned}); reset the pin if the device's certificate changed"
+        "pin {pin} refuses sha256 {seen} (pinned sha256 {pinned}); reset the pin if the \
+         device's certificate changed"
     )]
-    Mismatch { seen: String, pinned: String },
+    Mismatch {
+        seen: String,
+        pinned: String,
+        /// [`PinKey::target`]: what the operator resets.
+        pin: String,
+    },
     #[error("the instance or host holds the most TLS pins it may; reset unused pins")]
     Full,
     #[error("storing the certificate pin failed")]
@@ -371,8 +381,10 @@ pub(super) enum Connected {
 
 /// TLS handshake with the server on `stream` (connected to `peer`) for
 /// `host:port` as the request named it (`target`), for `policy`'s
-/// instance. A new pin is logged and audited here, even when the
-/// request is abandoned meanwhile.
+/// instance, checking the certificate against the pin `keyed` (the key
+/// the request named) or, without one, `host:port`'s. A new pin is
+/// logged and audited here, even when the request is abandoned meanwhile.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn connect(
     client: &TlsClient,
     policy: &Arc<NetworkPolicy>,
@@ -381,6 +393,7 @@ pub(super) async fn connect(
     peer: SocketAddr,
     host: &str,
     port: u16,
+    keyed: Option<PinKey>,
 ) -> Result<Connected, Error> {
     let server_name = match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ServerName::IpAddress(ip.into()),
@@ -395,11 +408,12 @@ pub(super) async fn connect(
         trust: Mutex::new(None),
         seen: Mutex::new(None),
     });
-    let key = PinKey {
+    let key = keyed.unwrap_or_else(|| PinKey {
         instance_id: policy.instance_id().to_owned(),
         host: crate::state::tls_pins::normalize_host(host),
         port,
-    };
+    });
+    let pin = key.target();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&client.provider))
         .with_safe_default_protocol_versions()
         .map_err(|_| Error::TlsProtocolError)?
@@ -421,6 +435,7 @@ pub(super) async fn connect(
                     Ok(Connected::Refused(PinDenial::Mismatch {
                         seen: seen.to_hex(),
                         pinned: pinned.to_hex(),
+                        pin,
                     }))
                 }
                 _ => Err(tls_error(&err)),
@@ -440,6 +455,7 @@ pub(super) async fn connect(
                 Some(pinned) if pinned != seen => Ok(Connected::Refused(PinDenial::Mismatch {
                     seen: seen.to_hex(),
                     pinned: pinned.to_hex(),
+                    pin,
                 })),
                 _ => Ok(Connected::Stream(Box::new(tls))),
             }
@@ -447,7 +463,15 @@ pub(super) async fn connect(
         Some(Trust::FirstUse(seen)) => {
             let pins = Arc::clone(&client.pins);
             let (policy, target) = (Arc::clone(policy), target.to_owned());
+            // A keyed pin's audit row names its key too, first, so the
+            // 128-byte cap never cuts it.
+            let audited = if key.is_keyed() {
+                format!("{pin}/{target}")
+            } else {
+                target.clone()
+            };
             let installation = policy.installation_uuid().to_owned();
+            let logged_pin = pin.clone();
             // The audit row's caller: task-locals don't reach the
             // blocking thread.
             let ctx = crate::auth::invocation::current();
@@ -459,12 +483,13 @@ pub(super) async fn connect(
                     tracing::warn!(
                         target: "host.network",
                         instance_id = %key.instance_id,
-                        host = %key.host,
-                        port = key.port,
+                        url = %target,
+                        // Not `pin`: the log store masks a field so named.
+                        tls_pin = %logged_pin,
                         sha256 = %seen.to_hex(),
                         "trusting a certificate the system roots don't vouch for, on first use",
                     );
-                    let audit = || policy.audit_pinned(&target, seen);
+                    let audit = || policy.audit_pinned(&audited, seen);
                     match ctx {
                         Some(ctx) => crate::auth::invocation::CURRENT.sync_scope(ctx, audit),
                         None => audit(),
@@ -474,7 +499,7 @@ pub(super) async fn connect(
             })
             .await
             .map_err(|_| Error::InternalError(Some("pin check failed".into())))?;
-            Ok(first_use_outcome(check, seen, tls))
+            Ok(first_use_outcome(check, seen, pin, tls))
         }
         // rustls always verifies the certificate before completing.
         None => Err(Error::TlsCertificateError),
@@ -485,6 +510,7 @@ pub(super) async fn connect(
 fn first_use_outcome(
     check: Result<PinCheck, rusqlite::Error>,
     seen: Fingerprint,
+    pin: String,
     tls: TlsStream,
 ) -> Connected {
     match check {
@@ -492,6 +518,7 @@ fn first_use_outcome(
         Ok(PinCheck::Mismatch(pinned)) => Connected::Refused(PinDenial::Mismatch {
             seen: seen.to_hex(),
             pinned: pinned.to_hex(),
+            pin,
         }),
         Ok(PinCheck::Full) => Connected::Refused(PinDenial::Full),
         Ok(PinCheck::Retired) => Connected::Refused(PinDenial::Retired),

@@ -12,8 +12,11 @@
 //!    no second lookup;
 //! 4. for `https://`, runs the TLS handshake for the host the request
 //!    named ([`super::tls`]), refusing (and auditing) a LAN device whose
-//!    certificate doesn't match its pin;
-//! 5. sends the request over HTTP/1.1.
+//!    certificate doesn't match its pin: the pin for the host and port,
+//!    or for the key the request names in the reserved
+//!    [`PIN_KEY_HEADER`] (a device id, so the pin follows the device to
+//!    any address);
+//! 5. sends the request over HTTP/1.1, without [`PIN_KEY_HEADER`].
 //!
 //! `wasi:http` doesn't follow redirects: a 3xx goes back to the plugin,
 //! and following it is a new request that runs these steps again.
@@ -40,6 +43,7 @@ use wasmtime_wasi_http::{Error, RequestOptions, WasiBody, WasiHttpHooks};
 
 use super::policy::{Denial, NetworkPolicy, Use};
 use super::tls::{Connected, TlsClient};
+use crate::state::tls_pins::PinKey;
 
 /// What the HTTP connection runs over: plain TCP or TLS.
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -125,6 +129,10 @@ pub(crate) const FIELD_SIZE_LIMIT: usize = 16 * 1024;
 /// name once against [`FIELD_SIZE_LIMIT`] but copies it for every value
 /// when listing or encoding the map; capping the name bounds that.
 const MAX_FIELD_NAME_LEN: usize = 256;
+/// The request header naming the TLS pin key ([`PinKey::keyed`]);
+/// removed before the request is sent. The SDK copies it as
+/// `streaming::http::PIN_KEY_HEADER`; a unit test keeps the two equal.
+pub(crate) const PIN_KEY_HEADER: &str = "oxidhome-tls-pin-key";
 
 /// `fields` constructors and mutators, wrapped to refuse header names over
 /// [`MAX_FIELD_NAME_LEN`] (`invalid-syntax`), and to fail a map over
@@ -464,7 +472,9 @@ async fn checked_addresses(
 }
 
 /// TLS handshake for `host` on `stream`, by `deadline`; refuses (and
-/// audits) a certificate that doesn't match its pin.
+/// audits) a certificate that doesn't match its pin (`keyed`, or
+/// `host:port`'s).
+#[allow(clippy::too_many_arguments)]
 async fn secure(
     policy: &Arc<NetworkPolicy>,
     client: &TlsClient,
@@ -472,12 +482,13 @@ async fn secure(
     target: &str,
     host: &str,
     port: u16,
+    keyed: Option<PinKey>,
     deadline: tokio::time::Instant,
 ) -> Result<Box<dyn Io>, Error> {
     let peer = stream.peer_addr().map_err(Error::Connect)?;
     let connected = tokio::time::timeout_at(
         deadline,
-        super::tls::connect(client, policy, target, stream, peer, host, port),
+        super::tls::connect(client, policy, target, stream, peer, host, port, keyed),
     )
     .await
     .map_err(|_| Error::ConnectionTimeout)??;
@@ -539,6 +550,25 @@ fn hyper_error(err: hyper::Error) -> Error {
     }
 }
 
+/// Remove [`PIN_KEY_HEADER`] from `headers`; the pin it names for
+/// `instance_id`, if any. A repeated or invalid key fails the request
+/// (`HTTP-request-header-size` naming the header): nothing is sent.
+fn take_pin_key(instance_id: &str, headers: &mut http::HeaderMap) -> Result<Option<PinKey>, Error> {
+    let values = headers.get_all(PIN_KEY_HEADER).iter().count();
+    let Some(value) = headers.remove(PIN_KEY_HEADER) else {
+        return Ok(None);
+    };
+    let keyed = value
+        .to_str()
+        .ok()
+        .filter(|_| values == 1)
+        .and_then(|key| PinKey::keyed(instance_id, key));
+    keyed.map(Some).ok_or_else(|| Error::HttpRequestHeaderSize {
+        field_name: Some(PIN_KEY_HEADER.to_owned()),
+        field_size: u32::try_from(value.len()).ok(),
+    })
+}
+
 /// Connect to each checked address in turn, within one deadline;
 /// never a fresh lookup.
 async fn connect_any(
@@ -582,6 +612,7 @@ fn plain_authority(authority: &http::uri::Authority) -> bool {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn send(
     policy: Arc<NetworkPolicy>,
     tls_client: Arc<TlsClient>,
@@ -599,6 +630,8 @@ async fn send(
     if request.method() == http::Method::CONNECT {
         return Err(Error::HttpRequestMethodInvalid);
     }
+    // Removed from every request, `http://` too: it is for the host.
+    let keyed = take_pin_key(policy.instance_id(), request.headers_mut())?;
     let uri = request.uri().clone();
     let authority = uri.authority().ok_or(Error::HttpRequestUriInvalid)?;
     // Userinfo would reach the `Host` header and the audit row; the
@@ -639,7 +672,17 @@ async fn send(
 
     let stream = connect_any(addrs, deadline).await?;
     let stream: Box<dyn Io> = if tls {
-        secure(&policy, &tls_client, stream, &target, &host, port, deadline).await?
+        secure(
+            &policy,
+            &tls_client,
+            stream,
+            &target,
+            &host,
+            port,
+            keyed,
+            deadline,
+        )
+        .await?
     } else {
         Box::new(stream)
     };
@@ -761,6 +804,53 @@ mod tests {
             oxidhome_sdk::streaming::http::MAX_HEADER_BYTES,
             super::FIELD_SIZE_LIMIT
         );
+    }
+
+    /// The SDK names the pin key header and its bound as constants of
+    /// its own; they must not drift from the host's.
+    #[test]
+    fn the_sdk_pin_key_header_is_the_hosts() {
+        assert_eq!(
+            oxidhome_sdk::streaming::http::PIN_KEY_HEADER,
+            super::PIN_KEY_HEADER
+        );
+        assert_eq!(
+            oxidhome_sdk::streaming::http::MAX_PIN_KEY_LEN,
+            crate::state::tls_pins::MAX_PIN_KEY_LEN
+        );
+    }
+
+    #[test]
+    fn the_pin_key_header_is_taken_out_and_checked() {
+        use super::{PIN_KEY_HEADER, take_pin_key};
+        use wasmtime_wasi_http::Error;
+        let mut headers = http::HeaderMap::new();
+        headers.insert("accept", http::HeaderValue::from_static("*/*"));
+        assert!(matches!(take_pin_key("cam", &mut headers), Ok(None)));
+
+        headers.insert(PIN_KEY_HEADER, http::HeaderValue::from_static("8006AB"));
+        let key = take_pin_key("cam", &mut headers).unwrap().unwrap();
+        assert_eq!(
+            (key.instance_id.as_str(), key.host.as_str(), key.port),
+            ("cam", "key:8006ab", 0)
+        );
+        assert!(headers.get(PIN_KEY_HEADER).is_none());
+        assert!(headers.get("accept").is_some());
+
+        for bad in [vec!["a.b"], vec!["a", "b"], vec![""]] {
+            for v in &bad {
+                headers.append(PIN_KEY_HEADER, http::HeaderValue::from_str(v).unwrap());
+            }
+            assert!(
+                matches!(
+                    take_pin_key("cam", &mut headers),
+                    Err(Error::HttpRequestHeaderSize { field_name: Some(ref n), .. }) if n == PIN_KEY_HEADER
+                ),
+                "{bad:?}"
+            );
+            // Removed even when refused.
+            assert!(headers.get(PIN_KEY_HEADER).is_none(), "{bad:?}");
+        }
     }
 
     /// A request that runs out the SDK's default total timeout must

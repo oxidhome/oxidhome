@@ -379,7 +379,8 @@ const INITIAL_SCHEMA: &str = "
 
     -- Certificates streaming instances trusted on first use for LAN
     -- devices (`state::tls_pins`), keyed by instance, the request's
-    -- host and port, and plugin installation. Reset by the operator;
+    -- host and port (or `key:<key>` and 0 for a pin the request keyed
+    -- by device), and plugin installation. Reset by the operator;
     -- deleted with the plugin's uninstall.
     CREATE TABLE network_tls_pin (
         instance_id       TEXT NOT NULL,
