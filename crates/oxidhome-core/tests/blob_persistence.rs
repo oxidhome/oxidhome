@@ -24,8 +24,6 @@
 #[path = "support.rs"]
 mod support;
 
-use std::path::PathBuf;
-
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::types::{KeyValue, Value};
 use oxidhome_core::{Engine, PluginInstance};
@@ -44,7 +42,7 @@ async fn blobs_survive_host_restart() {
         .join("examples")
         .join("snapshot-saver");
 
-    let state_dir = tempdir();
+    let state_dir = support::tempdir("blob");
     let instance_id: String;
 
     {
@@ -128,36 +126,4 @@ async fn blobs_survive_host_restart() {
         4 * 1024 * 1024,
         "quota should match the manifest's `blob_quota_mb = 4`",
     );
-}
-
-// ── tempdir helper ──────────────────────────────────────────────────
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn tempdir() -> TempDir {
-    let base = std::env::temp_dir();
-    let name = format!(
-        "oxidhome-blob-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let path = base.join(name);
-    std::fs::create_dir_all(&path).expect("mk tempdir");
-    TempDir { path }
 }

@@ -11,14 +11,12 @@
 #[path = "support.rs"]
 mod support;
 
-use std::path::PathBuf;
-
 use oxidhome_core::{Engine, PluginInstance};
 
 /// Plugin directory with no manifest → load errors loudly.
 #[tokio::test(flavor = "current_thread")]
 async fn missing_manifest_fails_with_clear_error() {
-    let empty_dir = tempdir();
+    let empty_dir = support::tempdir("manifest");
     let engine = Engine::new().expect("engine");
     // `PluginInstance` doesn't implement `Debug` (holds a
     // `wasmtime::Store`), so `.expect_err` won't type-check.
@@ -36,7 +34,7 @@ async fn missing_manifest_fails_with_clear_error() {
 /// with the collected validator findings inline.
 #[tokio::test(flavor = "current_thread")]
 async fn invalid_manifest_fails_with_validator_errors() {
-    let dir = tempdir();
+    let dir = support::tempdir("manifest");
     // `plugin.id` doesn't match the reverse-DNS shape → validator
     // emits `InvalidPluginId`.
     std::fs::write(
@@ -70,7 +68,7 @@ wasm = "irrelevant.wasm"
 /// preflight before instantiation.
 #[tokio::test(flavor = "current_thread")]
 async fn sdk_below_minimum_fails_compat_preflight() {
-    let dir = tempdir();
+    let dir = support::tempdir("manifest");
     std::fs::write(
         dir.path().join("manifest.toml"),
         r#"manifest_version = 1
@@ -125,7 +123,7 @@ async fn loader_path_register_device_for_undeclared_capability_denied() {
     // file is *copied* into the tempdir rather than referenced via a
     // symlink (which the loader's canonicalize check would refuse
     // for landing outside the plugin dir).
-    let dir = tempdir();
+    let dir = support::tempdir("manifest");
     let wasm_dst = dir.path().join("simulated_switch.wasm");
     std::fs::copy(&wasm_src, &wasm_dst).expect("copy wasm");
     std::fs::write(
@@ -188,8 +186,8 @@ async fn raw_path_load_refused_when_plugin_id_matches_installed_but_path_differs
     assert!(wasm_src.is_file(), "missing build artifact: {wasm_src:?}");
 
     // Stage a source dir + install it into the engine's plugins root.
-    let state_dir = tempdir();
-    let source = tempdir();
+    let state_dir = support::tempdir("manifest");
+    let source = support::tempdir("manifest");
     let wasm_in_source = source.path().join("simulated_switch.wasm");
     std::fs::copy(&wasm_src, &wasm_in_source).expect("copy wasm to source");
     std::fs::write(
@@ -216,7 +214,7 @@ declares_devices = ["switch"]
         .expect("install");
 
     // Now stage a DIFFERENT dir with the same plugin_id.
-    let attacker = tempdir();
+    let attacker = support::tempdir("manifest");
     let wasm_in_attacker = attacker.path().join("simulated_switch.wasm");
     std::fs::copy(&wasm_src, &wasm_in_attacker).expect("copy wasm to attacker");
     std::fs::write(
@@ -267,8 +265,8 @@ async fn installed_load_refused_when_installation_uuid_rotated() {
     use oxidhome_core::runtime::{LoadMode, PluginInstance};
 
     let wasm_src = support::build_example("simulated-switch", "simulated_switch.wasm");
-    let state_dir = tempdir();
-    let source = tempdir();
+    let state_dir = support::tempdir("manifest");
+    let source = support::tempdir("manifest");
     let wasm_in_source = source.path().join("simulated_switch.wasm");
     std::fs::copy(&wasm_src, &wasm_in_source).expect("copy wasm to source");
     std::fs::write(
@@ -341,7 +339,7 @@ async fn load_with_pinned_manifest_uses_pinned_bytes_not_disk() {
     let wasm_src = support::build_example("simulated-switch", "simulated_switch.wasm");
     assert!(wasm_src.is_file(), "missing build artifact: {wasm_src:?}");
 
-    let dir = tempdir();
+    let dir = support::tempdir("manifest");
     let wasm_dst = dir.path().join("simulated_switch.wasm");
     std::fs::copy(&wasm_src, &wasm_dst).expect("copy wasm");
 
@@ -400,39 +398,4 @@ declares_devices = ["switch"]
         "example.pinned",
         "loaded manifest must reflect the pinned bytes, not the on-disk manifest",
     );
-}
-
-/// Tiny tempdir helper. The integration tests already use
-/// `tokio::fs` indirectly via the loader; using std `tempfile`-style
-/// scratch here keeps the dep surface small.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        // Best-effort; if the test framework has already torn down
-        // the directory we don't care.
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn tempdir() -> TempDir {
-    let base = std::env::temp_dir();
-    let name = format!(
-        "oxidhome-manifest-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let path = base.join(name);
-    std::fs::create_dir_all(&path).expect("mk tempdir");
-    TempDir { path }
 }

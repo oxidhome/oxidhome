@@ -27,8 +27,6 @@
 #[path = "support.rs"]
 mod support;
 
-use std::path::PathBuf;
-
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::types::Value;
 use oxidhome_core::{Engine, PluginInstance};
@@ -42,7 +40,7 @@ async fn counter_persists_across_host_restart() {
         .join("examples")
         .join("kv-counter");
 
-    let state_dir = tempdir();
+    let state_dir = support::tempdir("storage");
 
     // Round 1 — write
     {
@@ -128,7 +126,7 @@ async fn storage_off_surfaces_through_init() {
     // Tempdir laid out as a real plugin install dir, but with
     // `storage_quota_kb` absent (the default zero) so storage is
     // gated off.
-    let dir = tempdir();
+    let dir = support::tempdir("storage");
     let wasm_src = support::workspace_root()
         .join("examples")
         .join("kv-counter")
@@ -153,7 +151,7 @@ wasm = "kv_counter.wasm"
     )
     .expect("write manifest");
 
-    let engine = Engine::with_state_dir(state_dir_for_engine().path()).expect("engine");
+    let engine = Engine::with_state_dir(support::tempdir("engine-state").path()).expect("engine");
     let mut instance = PluginInstance::load(&engine, dir.path(), "kv_counter_bare")
         .await
         .expect("load (instantiation must succeed)");
@@ -166,53 +164,4 @@ wasm = "kv_counter.wasm"
         msg.contains("permission") && msg.contains("storage"),
         "expected `permission` + `storage` in error message, got: {msg}",
     );
-}
-
-// ── tempdir helper ──────────────────────────────────────────────────
-//
-// Same shape as the one in `manifest_loader.rs` — local so the test
-// crate doesn't pick up an external dep.
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn tempdir() -> TempDir {
-    let base = std::env::temp_dir();
-    let name = format!(
-        "oxidhome-storage-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let path = base.join(name);
-    std::fs::create_dir_all(&path).expect("mk tempdir");
-    TempDir { path }
-}
-
-fn state_dir_for_engine() -> TempDir {
-    let base = std::env::temp_dir();
-    let name = format!(
-        "oxidhome-engine-state-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let path = base.join(name);
-    std::fs::create_dir_all(&path).expect("mk engine state dir");
-    TempDir { path }
 }

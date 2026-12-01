@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Workspace root — derives from the test crate's
@@ -89,20 +90,23 @@ impl Drop for TempDir {
 }
 
 /// Create a fresh temp directory under the system temp dir, named
-/// `oxidhome-<prefix>-<pid>-<nanos>` so concurrent test binaries
-/// don't collide. Removed on drop.
+/// `oxidhome-<prefix>-<pid>-<n>`. The counter keeps the tests of one
+/// binary apart (they run on parallel threads of one process), and
+/// `create_dir` skips past a leftover from an earlier process with
+/// the same pid. Removed on drop.
 #[must_use]
 pub fn tempdir(prefix: &str) -> TempDir {
-    let name = format!(
-        "oxidhome-{prefix}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let path = std::env::temp_dir().join(name);
-    std::fs::create_dir_all(&path).expect("mk tempdir");
-    TempDir { path }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("oxidhome-{prefix}-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return TempDir { path },
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("mk tempdir {}: {e}", path.display()),
+        }
+    }
 }
 
 /// Stage a plugin install dir in a fresh tempdir: copy `wasm_src` in

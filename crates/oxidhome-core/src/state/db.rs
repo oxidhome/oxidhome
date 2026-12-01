@@ -2157,20 +2157,22 @@ mod tests {
         );
     }
 
-    /// Tiny tempdir helper — same shape as the one in the
-    /// manifest-loader integration tests, kept local so this lib
-    /// test doesn't pick up an external dep.
+    /// Tiny tempdir helper, kept local so this lib test doesn't pick
+    /// up an external dep. Named by a counter, not the clock: the lib
+    /// tests share one process and two could read the same instant.
     fn tempdir_for_test() -> TempDir {
-        let base = std::env::temp_dir();
-        let path = base.join(format!(
-            "oxidhome-db-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&path).expect("mk tempdir");
-        TempDir { path }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("oxidhome-db-test-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return TempDir { path },
+                // A leftover from an earlier process with this pid.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("mk tempdir: {e}"),
+            }
+        }
     }
     struct TempDir {
         path: std::path::PathBuf,

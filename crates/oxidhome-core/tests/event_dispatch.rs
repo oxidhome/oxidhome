@@ -20,25 +20,27 @@
 #[path = "support.rs"]
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, Once};
 
 use oxidhome_core::host_impl::plugin::oxidhome::plugin::devices::Command as WitCommand;
 use oxidhome_core::{Engine, PluginInstance};
 use tracing_subscriber::layer::SubscriberExt as _;
 
-#[derive(Clone, Default)]
-struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedWriter {
-    type Writer = CapturedWriter;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
+thread_local! {
+    static CAPTURE: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
 }
 
-impl std::io::Write for CapturedWriter {
+/// Appends to the calling thread's capture buffer, if it has one.
+struct ThreadCapture;
+
+impl std::io::Write for ThreadCapture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("writer lock").extend_from_slice(buf);
+        CAPTURE.with_borrow(|c| {
+            if let Some(c) = c {
+                c.lock().expect("capture lock").extend_from_slice(buf);
+            }
+        });
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -46,17 +48,34 @@ impl std::io::Write for CapturedWriter {
     }
 }
 
+/// Capture the log lines this thread emits from now on.
+///
+/// A global subscriber routes each line to its thread's buffer. A
+/// `set_default` subscriber can't be used here: while it is the only
+/// dispatcher registered, tracing computes a callsite's cached
+/// interest against whatever dispatcher is current on the thread that
+/// first hits it, so a parallel test reaching the host's `log`
+/// callsite first (with no subscriber) disables it for every thread.
+fn capture_logs() -> Arc<Mutex<Vec<u8>>> {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(|| ThreadCapture)
+                .with_ansi(false)
+                .with_target(false)
+                .without_time(),
+        );
+        tracing::subscriber::set_global_default(subscriber).expect("global subscriber");
+    });
+    let buf = Arc::<Mutex<Vec<u8>>>::default();
+    CAPTURE.set(Some(Arc::clone(&buf)));
+    buf
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn drain_events_dispatches_to_plugin_on_event() {
-    let captured = CapturedWriter::default();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(captured.clone())
-            .with_ansi(false)
-            .with_target(false)
-            .without_time(),
-    );
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let captured = capture_logs();
 
     let _switch_wasm = support::build_example("simulated-switch", "simulated_switch.wasm");
     let _recorder_wasm = support::build_example("event-recorder", "event_recorder.wasm");
@@ -118,7 +137,7 @@ async fn drain_events_dispatches_to_plugin_on_event() {
     // The recorder's `on_event` body logs `event-recorder received
     // event topic=… device=…`. Capture-buffer-side assertion: the
     // line for the switch toggle must be there.
-    let output = String::from_utf8(captured.0.lock().unwrap().clone()).expect("utf-8 capture");
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf-8 capture");
     assert!(
         output.contains("event-recorder received event"),
         "expected recorder log line, got:\n{output}"
