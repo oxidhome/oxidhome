@@ -58,9 +58,10 @@
 //! self-signed certificate (a LAN device) that is otherwise valid (for
 //! the name too, unless the URL names an IP address) is trusted on first
 //! use: the host pins the certificate it sees first for that instance,
-//! host and port, and refuses any other (`TLS-certificate-error`,
-//! audited) until the operator resets the pin with `oxidhome tls-pin
-//! reset`. Public servers get no trust on first use, and any other
+//! host and port (or for the device key the request names with
+//! [`http::Request::tls_pin_key`], at any address), and refuses any other
+//! (`TLS-certificate-error`, audited) until the operator resets the pin
+//! with `oxidhome tls-pin reset`. Public servers get no trust on first use, and any other
 //! certificate fault (expired, issued for another host name) is refused.
 //!
 //! # What the host allows
