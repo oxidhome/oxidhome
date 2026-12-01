@@ -24,6 +24,14 @@
 //!
 //! A failed write is logged and the in-memory floor still applies for
 //! the life of the process: the floor only ever protects more.
+//!
+//! A row this binary can't read (a floor entry or override from a newer
+//! binary, or a hand edit) fails closed: [`DeviceMetaRow::apply`] treats
+//! the device as every sensitive category. The widening is kept apart
+//! from the stored floor, so later writes still compare against and
+//! store the real floor. Unknown floor entries are written back as they
+//! were; an operator override write (set or clear) replaces an unknown
+//! override and so repairs it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -43,13 +51,32 @@ pub struct DeviceMetaRow {
     pub sensitive_floor: SensitiveSet,
     /// The operator's raise, if any.
     pub category_override: Option<DeviceCategory>,
+    /// Stored floor entries this binary can't read. Kept, and written
+    /// back with the floor, so a write never drops them.
+    pub unreadable_floor: Vec<String>,
+    /// `true` when the stored override can't be read. Cleared by the
+    /// next override write, which replaces it.
+    pub unreadable_override: bool,
 }
 
 impl DeviceMetaRow {
-    /// `class` widened by this row's floor and override.
+    /// `true` when part of the stored row can't be read: the device is
+    /// then treated as every sensitive category.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable_override || !self.unreadable_floor.is_empty()
+    }
+
+    /// `class` widened by this row's floor and override, or by every
+    /// sensitive category when the row [`is_unreadable`](Self::is_unreadable).
     #[must_use]
     pub fn apply(&self, class: DeviceClass) -> DeviceClass {
-        let class = class.with_sensitive(self.sensitive_floor);
+        let floor = if self.is_unreadable() {
+            SensitiveCategory::ALL.into_iter().collect()
+        } else {
+            self.sensitive_floor
+        };
+        let class = class.with_sensitive(floor);
         match self.category_override {
             Some(c) => class.raised(c),
             None => class,
@@ -285,9 +312,11 @@ impl DeviceMetaStore {
         derived: DeviceClass,
     ) -> Result<(), ObserveError> {
         let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let floor = {
+        let (floor, unreadable_floor) = {
             let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
             let current = rows.get(device_id);
+            // The real floor, not an unreadable row's fail-closed
+            // widening: a newly derived category is still stored.
             let floor = current.map_or_else(SensitiveSet::empty, |r| r.sensitive_floor);
             let owner_known = current
                 .and_then(|r| r.owner_instance.as_deref())
@@ -311,11 +340,14 @@ impl DeviceMetaStore {
                     return Err(ObserveError::CapExceeded);
                 }
             }
-            floor
+            (
+                floor,
+                current.map_or_else(Vec::new, |r| r.unreadable_floor.clone()),
+            )
         };
         let new_floor = floor.union(derived.sensitive());
         if let Some(db) = &self.db {
-            let csv = new_floor.to_csv();
+            let csv = floor_csv(new_floor, &unreadable_floor);
             durable_write(db, |conn| {
                 conn.execute(
                     "INSERT INTO device_meta \
@@ -363,10 +395,11 @@ impl DeviceMetaStore {
         let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         if category.is_none() {
             // Clearing never leaves an empty row behind: an empty row
-            // would count against the instance's floor-row cap.
+            // would count against the instance's floor-row cap. A row
+            // with floor entries this binary can't read isn't empty.
             match self.get(device_id) {
                 None => return Ok(DeviceMetaRow::default()),
-                Some(row) if row.sensitive_floor.is_empty() => {
+                Some(row) if row.sensitive_floor.is_empty() && row.unreadable_floor.is_empty() => {
                     if let Some(db) = &self.db {
                         durable_write(db, |conn| {
                             conn.execute(
@@ -423,6 +456,8 @@ impl DeviceMetaStore {
         let row = rows.entry(device_id.to_owned()).or_default();
         let before = row.clone();
         row.category_override = category;
+        // The write replaced whatever override was stored.
+        row.unreadable_override = false;
         if owner.is_some() {
             row.owner_instance = owner;
         }
@@ -469,6 +504,19 @@ fn durable_write<R: Send>(
         }
         result
     })
+}
+
+/// The stored form of a floor: `floor`'s names, then the entries this
+/// binary couldn't read, so they survive the write.
+fn floor_csv(floor: SensitiveSet, unreadable: &[String]) -> String {
+    let mut csv = floor.to_csv();
+    for name in unreadable {
+        if !csv.is_empty() {
+            csv.push(',');
+        }
+        csv.push_str(name);
+    }
+    csv
 }
 
 /// Per-owner row counts and camera-row counts. An empty default row
@@ -520,36 +568,37 @@ impl OwnerIndex {
 fn decode_row(id: &str, owner: Option<String>, floor: &str, over: Option<&str>) -> DeviceMetaRow {
     // Rows are written only by this module, so a name it can't parse
     // comes from a newer binary (or a hand-edited file). Fail closed:
-    // the device is then treated as every sensitive category until the
-    // row is repaired, and the problem is logged at error.
-    let mut unreadable = false;
-    let mut sensitive_floor: SensitiveSet = floor
+    // the row remembers what it couldn't read, `apply` treats the
+    // device as every sensitive category until the row is repaired,
+    // and the problem is logged at error.
+    let mut unreadable_floor = Vec::new();
+    let sensitive_floor: SensitiveSet = floor
         .split(',')
         .filter(|n| !n.is_empty())
         .filter_map(|n| match n.parse() {
             Ok(c) => Some(c),
             Err(err) => {
                 tracing::error!(target: "auth.device_meta", device_id = id, %err, "unreadable floor entry");
-                unreadable = true;
+                unreadable_floor.push(n.to_owned());
                 None
             }
         })
         .collect();
+    let mut unreadable_override = false;
     let category_override = over.and_then(|n| match n.parse() {
         Ok(c) => Some(c),
         Err(err) => {
             tracing::error!(target: "auth.device_meta", device_id = id, %err, "unreadable category override");
-            unreadable = true;
+            unreadable_override = true;
             None
         }
     });
-    if unreadable {
-        sensitive_floor = SensitiveCategory::ALL.into_iter().collect();
-    }
     DeviceMetaRow {
         owner_instance: owner,
         sensitive_floor,
         category_override,
+        unreadable_floor,
+        unreadable_override,
     }
 }
 
@@ -711,21 +760,132 @@ mod tests {
     }
 
     /// A row this binary can't read is treated as every sensitive
-    /// category, not as none.
+    /// category, not as none, while its stored floor stays the real one.
     #[test]
     fn an_unreadable_row_fails_closed() {
+        let all: SensitiveSet = SensitiveCategory::ALL.into_iter().collect();
+        let switch = DeviceClass::of(DeviceCategory::Switch);
         let row = decode_row(DEV, Some("i".into()), "lock,teleporter", None);
-        assert_eq!(
-            row.sensitive_floor,
-            SensitiveCategory::ALL.into_iter().collect()
-        );
-        let row = decode_row(DEV, Some("i".into()), "", Some("toaster"));
-        assert!(row.sensitive_floor.contains(SensitiveCategory::Camera));
-        let row = decode_row(DEV, None, "lock", Some("opener"));
         assert_eq!(
             row.sensitive_floor,
             [SensitiveCategory::Lock].into_iter().collect()
         );
+        assert_eq!(row.unreadable_floor, ["teleporter"]);
+        assert_eq!(row.apply(switch).sensitive(), all);
+        let row = decode_row(DEV, Some("i".into()), "", Some("toaster"));
+        assert!(row.sensitive_floor.is_empty());
+        assert!(row.unreadable_override);
+        assert_eq!(row.apply(switch).sensitive(), all);
+        let row = decode_row(DEV, None, "lock", Some("opener"));
+        assert!(!row.is_unreadable());
+        assert_eq!(
+            row.apply(switch).sensitive(),
+            [SensitiveCategory::Lock, SensitiveCategory::Opener]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    /// Store a row as a newer binary (or a hand edit) might have.
+    fn store_raw(db: &Db, floor: &str, over: Option<&str>) {
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO device_meta \
+                   (device_id, owner_instance, sensitive_floor, category_override, updated_ms) \
+                 VALUES (?1, 'inst', ?2, ?3, 0)",
+                params![DEV, floor, over],
+            )
+        })
+        .unwrap();
+    }
+
+    /// The fail-closed widening of an unreadable override doesn't hide
+    /// a newly derived floor, and clearing the override repairs the row
+    /// without losing that floor.
+    #[test]
+    fn an_unreadable_override_keeps_the_derived_floor_and_clearing_repairs_it() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        store_raw(&db, "", Some("toaster"));
+        let store = DeviceMetaStore::open(Arc::clone(&db)).unwrap();
+        assert!(store.get(DEV).unwrap().is_unreadable());
+        assert!(store.instance_is_camera("inst"), "fails closed");
+        store
+            .observe(DEV, "inst", DeviceClass::of(DeviceCategory::Lock))
+            .unwrap();
+        let row = store.get(DEV).unwrap();
+        assert!(row.sensitive_floor.contains(SensitiveCategory::Lock));
+        assert!(row.is_unreadable(), "still fail-closed until repaired");
+        let row = store.set_override(DEV, None, None).unwrap();
+        assert!(!row.is_unreadable());
+        assert_eq!(
+            row.sensitive_floor,
+            [SensitiveCategory::Lock].into_iter().collect()
+        );
+        assert_eq!(store.get(DEV), Some(row.clone()));
+        assert!(!store.instance_is_camera("inst"), "camera count follows");
+        let reopened = DeviceMetaStore::open(db).unwrap();
+        assert_eq!(reopened.get(DEV), Some(row), "memory matched disk");
+        assert!(!reopened.instance_is_camera("inst"));
+    }
+
+    /// Clearing an unreadable override on a row with no floor removes
+    /// the row, in memory, on disk and in the camera index.
+    #[test]
+    fn clearing_an_unreadable_override_on_an_empty_row_removes_it() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        store_raw(&db, "", Some("toaster"));
+        let store = DeviceMetaStore::open(Arc::clone(&db)).unwrap();
+        assert!(store.instance_is_camera("inst"));
+        store.set_override(DEV, None, None).unwrap();
+        assert_eq!(store.get(DEV), None);
+        assert!(!store.instance_is_camera("inst"));
+        assert_eq!(DeviceMetaStore::open(db).unwrap().get(DEV), None);
+    }
+
+    /// Setting a new override on a row with an unreadable override
+    /// replaces it, and memory matches disk afterwards.
+    #[test]
+    fn setting_an_override_repairs_an_unreadable_one() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        store_raw(&db, "", Some("toaster"));
+        let store = DeviceMetaStore::open(Arc::clone(&db)).unwrap();
+        store
+            .observe(DEV, "inst", DeviceClass::of(DeviceCategory::Lock))
+            .unwrap();
+        let row = store
+            .set_override(DEV, Some(DeviceCategory::Opener), None)
+            .unwrap();
+        assert!(!row.is_unreadable());
+        assert_eq!(row.category_override, Some(DeviceCategory::Opener));
+        assert!(row.sensitive_floor.contains(SensitiveCategory::Lock));
+        assert!(!store.instance_is_camera("inst"));
+        assert_eq!(DeviceMetaStore::open(db).unwrap().get(DEV), Some(row));
+    }
+
+    /// An unreadable floor entry survives every write (nothing in this
+    /// binary can repair it), so the row stays fail-closed, while a
+    /// newly derived floor is still stored next to it.
+    #[test]
+    fn an_unreadable_floor_entry_survives_writes() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        store_raw(&db, "teleporter", Some("toaster"));
+        let store = DeviceMetaStore::open(Arc::clone(&db)).unwrap();
+        // No readable floor, but the unknown entry keeps the row.
+        let row = store.set_override(DEV, None, None).unwrap();
+        assert!(!row.unreadable_override);
+        assert!(row.is_unreadable(), "the floor entry is still unknown");
+        assert!(row.sensitive_floor.is_empty());
+        assert_eq!(store.get(DEV), Some(row), "clearing kept the row");
+        assert!(store.instance_is_camera("inst"));
+        store
+            .observe(DEV, "inst", DeviceClass::of(DeviceCategory::Lock))
+            .unwrap();
+        let row = store.get(DEV).unwrap();
+        assert!(row.sensitive_floor.contains(SensitiveCategory::Lock));
+        assert_eq!(row.unreadable_floor, ["teleporter"]);
+        let reopened = DeviceMetaStore::open(db).unwrap();
+        assert_eq!(reopened.get(DEV), Some(row));
+        assert!(reopened.instance_is_camera("inst"));
     }
 
     #[test]
