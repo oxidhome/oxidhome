@@ -1653,8 +1653,8 @@ interface host-network {
     /// blocking. Datagrams longer than 65535 bytes are truncated.
     ///
     /// Datagrams from senders the rules refuse are discarded unread, at
-    /// most 256 per call. An empty list means nothing else was queued
-    /// when the call returned. `would-block` means the call discarded
+    /// most 256 per call. An empty list (for a `max-results` above 0)
+    /// means nothing else was queued when the call returned. `would-block` means the call discarded
     /// 256 refused datagrams before reading an allowed one, so more may
     /// be queued behind them: call again, or wait on `subscribe`. The
     /// pollable (and the host's readiness wakeup) discards refused

@@ -4654,6 +4654,12 @@ pub struct NetworkGrantChangeView<'a> {
         'a,
         super::super::__buffa::view::NotRestartedInstanceView<'a>,
     >,
+    /// The host's interface networks the request covers whole and the new
+    /// grant doesn't: hidden from the plugin's `local-networks`, and subnet
+    /// broadcast to them is refused (ADR-0010).
+    ///
+    /// Field 5: `hidden_local_networks`
+    pub hidden_local_networks: ::buffa::RepeatedView<'a, &'a str>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for NetworkGrantChangeView<'a> {
@@ -4743,6 +4749,17 @@ impl<'a> ::buffa::MessageView<'a> for NetworkGrantChangeView<'a> {
                         )?,
                     );
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                view.hidden_local_networks.push(__elem);
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -4781,6 +4798,11 @@ impl<'a> ::buffa::MessageView<'a> for NetworkGrantChangeView<'a> {
                 .iter()
                 .map(|v| v.to_owned_from_source(__buffa_src))
                 .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+            hidden_local_networks: self
+                .hidden_local_networks
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -4814,6 +4836,9 @@ impl<'a> ::buffa::ViewEncode<'a> for NetworkGrantChangeView<'a> {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        for v in &self.hidden_local_networks {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -4846,6 +4871,9 @@ impl<'a> ::buffa::ViewEncode<'a> for NetworkGrantChangeView<'a> {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        for v in &self.hidden_local_networks {
+            ::buffa::types::put_string_field(5u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -4881,6 +4909,9 @@ impl<'__a> ::serde::Serialize for NetworkGrantChangeView<'__a> {
         }
         if !self.not_restarted.is_empty() {
             __map.serialize_entry("notRestarted", &*self.not_restarted)?;
+        }
+        if !self.hidden_local_networks.is_empty() {
+            __map.serialize_entry("hiddenLocalNetworks", &*self.hidden_local_networks)?;
         }
         __map.end()
     }
@@ -5009,6 +5040,15 @@ impl NetworkGrantChangeOwnedView {
         super::super::__buffa::view::NotRestartedInstanceView<'_>,
     > {
         &self.0.reborrow().not_restarted
+    }
+    /// The host's interface networks the request covers whole and the new
+    /// grant doesn't: hidden from the plugin's `local-networks`, and subnet
+    /// broadcast to them is refused (ADR-0010).
+    ///
+    /// Field 5: `hidden_local_networks`
+    #[must_use]
+    pub fn hidden_local_networks(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+        &self.0.reborrow().hidden_local_networks
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<NetworkGrantChangeView<'static>>>

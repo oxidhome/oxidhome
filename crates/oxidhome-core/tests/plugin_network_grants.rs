@@ -788,6 +788,10 @@ async fn the_owner_narrows_and_resets_the_grant_over_connect() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["change"]["network"], network(&API));
+    // Proto JSON leaves an empty list out.
+    let hidden = &body["change"]["hiddenLocalNetworks"];
+    let hidden = if hidden.is_null() { &json!([]) } else { hidden };
+    assert_eq!(*hidden, hidden_local_networks(&API), "{body}");
     let listed = api_json(
         &g.router,
         &g.owner,
@@ -905,11 +909,10 @@ async fn the_owner_narrows_and_resets_the_grant_over_mcp() {
         json!({"plugin_id": PLUGIN_ID, "rules": []}),
     )
     .await;
-    assert_eq!(
-        set["result"]["structuredContent"]["network"],
-        network(&[]),
-        "{set}"
-    );
+    let content = &set["result"]["structuredContent"];
+    let got = (&content["network"], &content["hidden_local_networks"]);
+    let want = (network(&[]), hidden_local_networks(&[]));
+    assert_eq!(got, (&want.0, &want.1), "{set}");
     let shown = call(
         &g.owner,
         &session,
@@ -1171,6 +1174,11 @@ fn the_cli_sets_and_resets_the_grant_offline() {
         stdout.contains("\teffective\ttcp://192.168.1.20:554\n"),
         "{stdout}"
     );
+    let hidden: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("\thidden-local-network\t"))
+        .collect();
+    assert_eq!(json!(hidden), hidden_local_networks(&CAMERA), "{stdout}");
 
     // Refusals: widening, a bad rule, an unknown plugin, bad usage.
     let out = cli(&["grant", PLUGIN_ID, "udp://10.0.0.0/8:53"]);

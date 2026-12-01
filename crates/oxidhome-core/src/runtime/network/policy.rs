@@ -350,7 +350,7 @@ fn covered_networks(
 
 /// The networks of `interfaces` that `requested` covers whole and
 /// `granted` doesn't: what narrowing the grant hid from
-/// `local-networks`.
+/// `local-networks`. At most [`MAX_LOCAL_NETWORKS`].
 fn hidden_networks(
     requested: &[CompiledRule],
     granted: &[CompiledRule],
@@ -359,6 +359,7 @@ fn hidden_networks(
     covered_networks(requested, interfaces)
         .difference(&covered_networks(granted, interfaces))
         .copied()
+        .take(MAX_LOCAL_NETWORKS)
         .collect()
 }
 

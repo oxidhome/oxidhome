@@ -57,7 +57,8 @@ const MULTICAST_HOPS: u32 = 1;
 pub struct DiscoverySocket {
     socket: std::net::UdpSocket,
     readiness: tokio::net::UdpSocket,
-    /// Where `ready` peeks at a waiting datagram's sender.
+    /// Where `ready` peeks at a waiting datagram's sender, and
+    /// `receive` reads.
     peek_buf: Box<[u8]>,
     /// A socket error `ready` took from the system (a peek clears it),
     /// kept for the next `receive` to report.
@@ -83,12 +84,11 @@ impl DiscoverySocket {
             return Err(error_code(&e));
         }
         let mut out = Vec::new();
-        let mut buf = vec![0u8; MAX_DATAGRAM];
         let mut discarded = 0;
         while out.len() < max {
-            match self.socket.recv_from(&mut buf) {
+            match self.socket.recv_from(&mut self.peek_buf) {
                 Ok((n, from)) if self.admits(from) => out.push(Datagram {
-                    data: buf[..n].to_vec(),
+                    data: self.peek_buf[..n].to_vec(),
                     remote_address: addr_to_wit(from),
                 }),
                 // Not audited: a filter on what arrives, as for

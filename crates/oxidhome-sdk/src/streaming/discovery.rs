@@ -13,9 +13,16 @@
 //! // the devices that answer, such as `udp://192.168.0.0/16:9999`.
 //! let socket = DiscoverySocket::bind_v4(0)?;
 //! socket.send_to(b"probe", (LIMITED_BROADCAST, 9999).into())?;
-//! // Later, from `tick`:
-//! for datagram in socket.recv(16)? {
-//!     oxidhome_sdk::tracing::info!(from = %datagram.from, "reply");
+//! // Later, from `tick` (`WouldBlock`: refused datagrams filled the
+//! // call; the host wakes the plugin again when an allowed one waits):
+//! match socket.recv(16) {
+//!     Ok(datagrams) => {
+//!         for datagram in datagrams {
+//!             oxidhome_sdk::tracing::info!(from = %datagram.from, "reply");
+//!         }
+//!     }
+//!     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+//!     Err(e) => return Err(e),
 //! }
 //! # Ok::<(), std::io::Error>(())
 //! ```

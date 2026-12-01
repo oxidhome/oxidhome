@@ -2562,6 +2562,18 @@ pub struct NetworkGrantChange {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub not_restarted: ::buffa::alloc::vec::Vec<NotRestartedInstance>,
+    /// The host's interface networks the request covers whole and the new
+    /// grant doesn't: hidden from the plugin's `local-networks`, and subnet
+    /// broadcast to them is refused (ADR-0010).
+    ///
+    /// Field 5: `hidden_local_networks`
+    #[serde(
+        rename = "hiddenLocalNetworks",
+        alias = "hidden_local_networks",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub hidden_local_networks: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2573,6 +2585,7 @@ impl ::core::fmt::Debug for NetworkGrantChange {
             .field("network", &self.network)
             .field("restarted", &self.restarted)
             .field("not_restarted", &self.not_restarted)
+            .field("hidden_local_networks", &self.hidden_local_networks)
             .finish()
     }
 }
@@ -2625,6 +2638,9 @@ impl ::buffa::Message for NetworkGrantChange {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        for v in &self.hidden_local_networks {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -2656,6 +2672,9 @@ impl ::buffa::Message for NetworkGrantChange {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        for v in &self.hidden_local_networks {
+            ::buffa::types::put_string_field(5u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2711,6 +2730,17 @@ impl ::buffa::Message for NetworkGrantChange {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.not_restarted.push(elem);
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.hidden_local_networks.push(__elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2723,6 +2753,7 @@ impl ::buffa::Message for NetworkGrantChange {
         self.network = ::buffa::MessageField::none();
         self.restarted.clear();
         self.not_restarted.clear();
+        self.hidden_local_networks.clear();
         self.__buffa_unknown_fields.clear();
     }
 }

@@ -287,7 +287,9 @@ pub(super) fn list_tools() -> Vec<Tool> {
              requests: a grant narrows the request, never widens it (a wider rule is \
              refused). An empty list grants no network access. Running instances restart \
              under the new grant with their config. Returns the new `network` lists (as \
-             `plugins.show` shows them) and the restarted instances. Owner only \
+             `plugins.show` shows them), the host networks the grant hides from the \
+             plugin's local-network discovery (`hidden_local_networks`) and the restarted \
+             instances. Owner only \
              (`policy.manage`); audited with the old and new grant.",
             Arc::new(plugins_set_network_grant_schema()),
         )

@@ -3998,6 +3998,19 @@ wasm = "plugin.wasm"
     /// can grant one host out of a requested range, a requested host
     /// out of a granted range, but nothing partly outside the request.
     #[test]
+    fn a_narrowed_grant_lists_the_local_networks_it_hides() {
+        let rules = |rs: &[&str]| -> Vec<NetworkRule> {
+            rs.iter().map(|r| r.parse().expect("rule")).collect()
+        };
+        // Every host has loopback (`127.0.0.0/8`).
+        let requested = rules(&["udp://127.0.0.0/8:9999"]);
+        let narrowed = NetworkGrants::new(&requested, &rules(&["udp://127.0.0.1:9999"]));
+        assert_eq!(narrowed.hidden_local_networks(), ["127.0.0.0/8"]);
+        let whole = NetworkGrants::new(&requested, &requested);
+        assert_eq!(whole.hidden_local_networks(), Vec::<String>::new());
+    }
+
+    #[test]
     fn effective_network_rules_narrow_by_containment() {
         let rules = |rs: &[&str]| -> Vec<NetworkRule> {
             rs.iter().map(|r| r.parse().expect("rule")).collect()
