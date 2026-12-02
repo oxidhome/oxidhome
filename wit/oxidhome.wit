@@ -788,8 +788,9 @@ interface media {
   ///
   /// Both keys name fields of this plugin instance's configuration (the
   /// values `host-config` returns). Each must resolve to a
-  /// `value::string-val`; anything else fails the pipeline with
-  /// `error::invalid-argument(...)`.
+  /// `value::string-val`; anything else fails `start-pipeline` (or
+  /// `update`, or the pipeline the host starts from `setup-pipeline`)
+  /// with `error::invalid-argument(...)`.
   record credential-ref {
     username-key: string,
     password-key: string,
@@ -839,7 +840,14 @@ interface media {
   /// There is no local-file source: the host never opens a filesystem
   /// path on a plugin's behalf.
   variant media-source {
-    /// RTSP (`rtsp://`).
+    /// RTSP (`rtsp://`), with basic or digest auth as the server asks.
+    /// The host sets up the first video stream (H.264, H.265) and the
+    /// first audio stream (G.711, Opus, AAC-hbr) the server describes,
+    /// video first, and no others. The pipeline fails when the server
+    /// offers neither, when connecting (lookup to the `PLAY` answer)
+    /// takes over 10 seconds, when 15 seconds pass without an access unit
+    /// (the first counted from the start of the connect), on a message
+    /// over 1 MiB, and when the server ends the session.
     rtsp(network-endpoint),
     /// HTTP (`http://`), e.g. MJPEG-over-HTTP pulled from a camera.
     http(network-endpoint),

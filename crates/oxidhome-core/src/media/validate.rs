@@ -3,9 +3,9 @@
 //! (ADR-0002).
 //!
 //! A malformed description is refused with `invalid-argument`. A
-//! well-formed one asking for something this build can't do (a network
-//! source, a transcoding step, a sink other than the host's own live
-//! view, a snapshot source, motion activation) is refused with
+//! well-formed one asking for something this build can't do (an `http`
+//! or `https` source, a transcoding step, a sink other than the host's
+//! own live view, a snapshot source, motion activation) is refused with
 //! `unavailable`, and only once the whole description passed the
 //! `invalid-argument` checks, so a plugin sees the same answer whatever
 //! the build.
@@ -41,12 +41,30 @@ pub struct TrackPlan {
     pub channels: Option<u8>,
 }
 
-/// A pipeline this host can run: a plugin-pipe source with these tracks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A pipeline this host can run: a plugin-pipe source with these
+/// tracks, or a network source the host opens.
+#[derive(Debug, Clone)]
 pub struct Plan {
+    /// The plugin-pipe tracks; none for a network source, whose tracks
+    /// come from the server.
     pub tracks: Vec<TrackPlan>,
+    /// The network source.
+    pub network: Option<NetworkPlan>,
     /// `on-demand` (else `always`).
     pub on_demand: bool,
+}
+
+/// A network source the host opens.
+#[derive(Debug, Clone)]
+pub struct NetworkPlan {
+    pub scheme: Scheme,
+    pub endpoint: wit::NetworkEndpoint,
+}
+
+/// The scheme of a network source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Rtsp,
 }
 
 /// Check `pipeline` and, when this build can run it, say how.
@@ -64,9 +82,16 @@ pub fn validate_pipeline(pipeline: &wit::MediaPipeline) -> Result<Plan, types::E
     if let Some(msg) = check.unavailable {
         return Err(types::Error::Unavailable(msg));
     }
-    let tracks = check.tracks;
+    let network = match &pipeline.source {
+        wit::MediaSource::Rtsp(endpoint) => Some(NetworkPlan {
+            scheme: Scheme::Rtsp,
+            endpoint: endpoint.clone(),
+        }),
+        _ => None,
+    };
     Ok(Plan {
-        tracks,
+        tracks: check.tracks,
+        network,
         on_demand: pipeline.activation == wit::ActivationPolicy::OnDemand,
     })
 }
@@ -140,10 +165,7 @@ impl Check {
 
     fn source(&mut self, source: &wit::MediaSource) {
         match source {
-            wit::MediaSource::Rtsp(ep) => {
-                self.endpoint("source", ep);
-                self.unavailable("this host can't open rtsp sources yet");
-            }
+            wit::MediaSource::Rtsp(ep) => self.endpoint("source", ep),
             wit::MediaSource::Http(ep) | wit::MediaSource::Https(ep) => {
                 self.endpoint("source", ep);
                 self.unavailable("this host can't open http sources yet");

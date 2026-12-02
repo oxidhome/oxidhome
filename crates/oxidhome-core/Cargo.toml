@@ -256,6 +256,9 @@ http-body.workspace = true
 bytes.workspace = true
 # Phase 9: H.264 SPS parsing (frame size) for pipe sources.
 h264-reader.workspace = true
+# Phase 9.2: RTSP sources (`media::source::rtsp`).
+retina.workspace = true
+url.workspace = true
 
 [build-dependencies]
 # `build.rs` parses `wit/` and encodes the `oxidhome:plugin` package
@@ -273,6 +276,9 @@ wit-component = { workspace = true, features = ["dummy-module"] }
 tokio-tungstenite.workspace = true
 # Phase 8.2: certificates for the TLS verifier's unit tests.
 rcgen.workspace = true
+# Phase 9.2: the test RTSP server checks digest answers (already in the
+# graph via retina's `http-auth`).
+md-5 = "0.10.6"
 # `http-body-util` is now a regular dep (see above); the 15-e
 # Connect server-streaming test and the 14.1 MCP handshake test
 # both use `BodyExt::frame()` off it.

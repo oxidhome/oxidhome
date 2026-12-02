@@ -1,16 +1,17 @@
-//! `network-endpoint` validation and the resolved-address policy.
+//! `network-endpoint` validation, address classes and the redirect rule.
 //!
-//! Two separate checks, because they run at different times:
-//!
-//! 1. [`validate_endpoint`] runs when a plugin hands the host a
-//!    `media-source::{rtsp, http}`: it checks the parts are well-formed
-//!    and can't smuggle a scheme, userinfo, or second authority.
-//! 2. [`check_resolved_addr`] runs on **every address the host is about to
-//!    connect to**: after the host resolves `host` itself, and again for
-//!    every redirect hop. The host must connect to exactly the address it
-//!    checked (no second DNS lookup), or DNS rebinding can swap the target
-//!    between check and connect. [`check_redirect`] caps the hops and
-//!    refuses TLS downgrades.
+//! - [`validate_endpoint`] runs when a plugin hands the host a
+//!   `network-endpoint`: it checks the parts are well-formed and can't
+//!   smuggle a scheme, userinfo, or second authority.
+//! - [`classify`] sorts an address into public, private, link-local,
+//!   loopback or forbidden. The instance's network policy
+//!   (`runtime::network`) decides every address the host connects to on
+//!   a plugin's behalf with it, after resolving the name itself, and the
+//!   host then connects to exactly the address it checked (no second DNS
+//!   lookup), or DNS rebinding could swap the target between check and
+//!   connect.
+//! - [`check_redirect`] caps the hops a media source follows and refuses
+//!   TLS downgrades; each hop's address is checked again.
 //!
 //! A hostname allowlist alone is not enough: a public name can resolve to
 //! `127.0.0.1`, and a public server can redirect to a private one. That is
@@ -28,31 +29,17 @@ pub const MAX_PATH_LEN: usize = 2048;
 /// Most redirects the host follows for one media source.
 pub const MAX_REDIRECTS: usize = 5;
 
-/// Address classes a plugin may be granted beyond public unicast.
-///
-/// Comes from the plugin's granted capabilities (the operator-approved
-/// copy, not the manifest's request). The default denies all three.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AddressGrant {
-    /// `127.0.0.0/8`, `::1`.
-    pub loopback: bool,
-    /// `169.254.0.0/16`, `fe80::/10`.
-    pub link_local: bool,
-    /// RFC 1918, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`, `64:ff9b:1::/48`.
-    pub private: bool,
-}
-
 /// What kind of address an IP is, for policy purposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressClass {
-    /// Globally routable unicast. Always allowed.
+    /// Globally routable unicast.
     Public,
-    /// Loopback. Allowed only with [`AddressGrant::loopback`].
+    /// `127.0.0.0/8`, `::1`.
     Loopback,
-    /// Link-local. Allowed only with [`AddressGrant::link_local`].
+    /// `169.254.0.0/16`, `fe80::/10`.
     LinkLocal,
-    /// Private / shared / unique-local. Allowed only with
-    /// [`AddressGrant::private`].
+    /// Private / shared / unique-local: RFC 1918, `100.64.0.0/10`,
+    /// `fc00::/7`, `fec0::/10`, `64:ff9b:1::/48`.
     Private,
     /// Unspecified, broadcast, multicast, documentation, benchmarking,
     /// IETF protocol assignments (incl. Teredo), or otherwise reserved.
@@ -89,8 +76,6 @@ pub enum EndpointError {
     PathTooLong,
     #[error("endpoint path may only contain printable ASCII and no '#'")]
     InvalidPathChar,
-    #[error("{addr} is a {class} address, which this plugin is not granted")]
-    AddressDenied { addr: IpAddr, class: AddressClass },
     #[error("more than {MAX_REDIRECTS} redirects")]
     TooManyRedirects,
     #[error("redirect from TLS to plaintext")]
@@ -166,33 +151,12 @@ fn validate_path(path: &str) -> Result<(), EndpointError> {
     Ok(())
 }
 
-/// Check one resolved address against the plugin's grant.
-///
-/// Call this for every address before connecting to it, including after
-/// each redirect.
-pub fn check_resolved_addr(addr: IpAddr, grant: AddressGrant) -> Result<(), EndpointError> {
-    let class = classify(addr);
-    let allowed = match class {
-        AddressClass::Public => true,
-        AddressClass::Loopback => grant.loopback,
-        AddressClass::LinkLocal => grant.link_local,
-        AddressClass::Private => grant.private,
-        AddressClass::Forbidden => false,
-    };
-    if allowed {
-        Ok(())
-    } else {
-        Err(EndpointError::AddressDenied { addr, class })
-    }
-}
-
 /// Check that the host may follow one more redirect: at most
 /// [`MAX_REDIRECTS`] hops, and never from TLS to plaintext (the request
 /// may carry credentials). `followed` is the number already followed.
 ///
-/// The redirect target is a new endpoint: the caller still runs
-/// [`validate_endpoint`] on it and [`check_resolved_addr`] on every
-/// address it resolves to.
+/// The redirect target is a new endpoint: the caller still checks every
+/// address it resolves to against the network policy.
 pub fn check_redirect(followed: usize, from_tls: bool, to_tls: bool) -> Result<(), EndpointError> {
     if followed >= MAX_REDIRECTS {
         Err(EndpointError::TooManyRedirects)
@@ -364,76 +328,6 @@ mod tests {
         assert_eq!(class("2002:808:808::1"), AddressClass::Public);
         assert_eq!(class("::ffff:192.88.99.2"), AddressClass::Forbidden);
         assert_eq!(class("2002:c058:6302::1"), AddressClass::Forbidden);
-    }
-
-    #[test]
-    fn grant_gates_each_class() {
-        let none = AddressGrant::default();
-        let addr = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(check_resolved_addr(addr("1.1.1.1"), none), Ok(()));
-        for (ip, grant) in [
-            (
-                "127.0.0.1",
-                AddressGrant {
-                    loopback: true,
-                    ..none
-                },
-            ),
-            (
-                "169.254.1.1",
-                AddressGrant {
-                    link_local: true,
-                    ..none
-                },
-            ),
-            (
-                "192.168.0.2",
-                AddressGrant {
-                    private: true,
-                    ..none
-                },
-            ),
-        ] {
-            assert!(
-                matches!(
-                    check_resolved_addr(addr(ip), none),
-                    Err(EndpointError::AddressDenied { .. })
-                ),
-                "{ip} denied without grant"
-            );
-            assert_eq!(check_resolved_addr(addr(ip), grant), Ok(()), "{ip}");
-        }
-        // A private grant doesn't open loopback or link-local.
-        let private = AddressGrant {
-            private: true,
-            ..none
-        };
-        assert!(check_resolved_addr(addr("127.0.0.1"), private).is_err());
-        assert!(check_resolved_addr(addr("fe80::1"), private).is_err());
-        // Nothing opens forbidden classes.
-        let all = AddressGrant {
-            loopback: true,
-            link_local: true,
-            private: true,
-        };
-        for ip in [
-            "0.0.0.0",
-            "224.0.0.1",
-            "255.255.255.255",
-            "::",
-            "ff02::1",
-            "4000::1",
-            "fe00::1",
-        ] {
-            assert_eq!(
-                check_resolved_addr(addr(ip), all),
-                Err(EndpointError::AddressDenied {
-                    addr: addr(ip),
-                    class: AddressClass::Forbidden
-                }),
-                "{ip}"
-            );
-        }
     }
 
     #[test]

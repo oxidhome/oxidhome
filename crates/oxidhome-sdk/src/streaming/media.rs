@@ -7,9 +7,17 @@
 //! (the host starts it) or with [`start_pipeline`]. The host checks the
 //! whole description before anything runs, and answers `unavailable`
 //! for what this build doesn't do. Today that is everything but a
-//! [`plugin_pipe`] source of `elementary-stream`, `rtp` or `mpeg-ts`
-//! tracks without sinks or steps other than a matching `demux`: the
-//! plugin writes frames or packets, consumers read access units.
+//! pipeline without sinks or steps (other than a matching `demux`)
+//! whose source is
+//!
+//! - a [`plugin_pipe`] of `elementary-stream`, `rtp` or `mpeg-ts`
+//!   tracks: the plugin writes frames or packets; or
+//! - [`MediaSource::Rtsp`]: the host connects to the camera itself, under
+//!   the instance's `[capabilities] network` rules (a `tcp` rule for the
+//!   camera's address and port), with the credentials the endpoint's
+//!   [`CredentialRef`] names in the instance config.
+//!
+//! Consumers read access units.
 //!
 //! Feed a pipe through the device's [`PipelineHandle`] ([`pipeline`]):
 //! [`PipelineHandle::pipe`] gives one [`PipeWriter`] per track, and
@@ -20,6 +28,26 @@
 //! ```ignore
 //! use oxidhome_sdk::streaming::media::{self, AudioCodec, VideoCodec};
 //!
+//! // The camera streams RTSP itself (manifest: `tcp://192.168.1.0/24:554`).
+//! fn setup_pipeline(&mut self, _device: String) -> Result<media::MediaPipeline, String> {
+//!     Ok(media::MediaPipeline {
+//!         source: media::MediaSource::Rtsp(media::NetworkEndpoint {
+//!             host: "192.168.1.20".into(),
+//!             port: None,
+//!             path: "/stream1".into(),
+//!             credential: Some(media::CredentialRef {
+//!                 username_key: "camera.username".into(),
+//!                 password_key: "camera.password".into(),
+//!             }),
+//!         }),
+//!         steps: Vec::new(),
+//!         sinks: Vec::new(),
+//!         activation: media::ActivationPolicy::OnDemand,
+//!         snapshot: None,
+//!     })
+//! }
+//!
+//! // Or the plugin feeds the frames.
 //! fn setup_pipeline(&mut self, _device: String) -> Result<media::MediaPipeline, String> {
 //!     Ok(media::plugin_pipe(
 //!         vec![

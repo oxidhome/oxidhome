@@ -42,7 +42,7 @@ pub(crate) use network::rule_covers as network_rule_covers;
 pub use registry::{InstanceRegistry, RegistryError};
 pub use sandbox::{SANDBOX_SEPARATOR, SandboxRegistry, sandbox_instance_id};
 pub use state::PluginState;
-pub(crate) use state::capability_name;
+pub(crate) use state::{capability_name, config_text};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

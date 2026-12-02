@@ -139,6 +139,9 @@ impl ConsumerSlot {
 #[derive(Debug)]
 struct HubInner {
     params: Vec<CodecParams>,
+    /// The video track, whose keyframes start a group of pictures. With
+    /// none, every keyframe of any track does.
+    lead: Option<u8>,
     /// The current group of pictures, in arrival order.
     gop: VecDeque<AccessUnit>,
     gop_bytes: usize,
@@ -154,9 +157,6 @@ struct HubInner {
 /// The hub of one pipeline. See the module docs.
 #[derive(Debug)]
 pub struct Hub {
-    /// The video track, whose keyframes start a group of pictures. With
-    /// none, every keyframe of any track does.
-    lead: Option<u8>,
     inner: Mutex<HubInner>,
     /// How many consumers are attached: the pipeline's demand.
     demand: watch::Sender<usize>,
@@ -166,13 +166,9 @@ impl Hub {
     /// A hub for tracks with these parameters.
     #[must_use]
     pub fn new(params: Vec<CodecParams>) -> Self {
-        let lead = params
-            .iter()
-            .position(|p| p.codec.is_video())
-            .and_then(|i| u8::try_from(i).ok());
         Self {
-            lead,
             inner: Mutex::new(HubInner {
+                lead: lead(&params),
                 params,
                 gop: VecDeque::new(),
                 gop_bytes: 0,
@@ -191,18 +187,14 @@ impl Hub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn starts_group(&self, unit: &AccessUnit) -> bool {
-        unit.keyframe && self.lead.is_none_or(|lead| lead == unit.track)
-    }
-
     /// Hand a unit to every consumer and the group cache.
     pub fn publish(&self, unit: &AccessUnit) {
-        let starts_group = self.starts_group(unit);
         let len = cost(unit);
         let mut inner = self.lock();
         if inner.closed || inner.idle {
             return;
         }
+        let starts_group = unit.keyframe && inner.lead.is_none_or(|lead| lead == unit.track);
         inner.started = true;
         if starts_group {
             inner.gop.clear();
@@ -246,6 +238,17 @@ impl Hub {
         if let Some(p) = self.lock().params.get_mut(usize::from(track)) {
             *p = params;
         }
+    }
+
+    /// Replace every track: a network source learns its tracks when it
+    /// connects, and may get other ones when it connects again. The
+    /// cached group of pictures belonged to the old ones and is dropped.
+    pub fn set_tracks(&self, params: Vec<CodecParams>) {
+        let mut inner = self.lock();
+        inner.lead = lead(&params);
+        inner.params = params;
+        inner.gop = VecDeque::new();
+        inner.gop_bytes = 0;
     }
 
     /// The parameters of every track.
@@ -336,6 +339,14 @@ impl Hub {
             slot.ready.notify_one();
         }
     }
+}
+
+/// The first video track of `params`.
+fn lead(params: &[CodecParams]) -> Option<u8> {
+    params
+        .iter()
+        .position(|p| p.codec.is_video())
+        .and_then(|i| u8::try_from(i).ok())
 }
 
 /// One consumer of a [`Hub`]. Dropping it detaches it.

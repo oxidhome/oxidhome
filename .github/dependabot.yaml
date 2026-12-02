@@ -31,3 +31,8 @@ updates:
       - dependency-name: "wasm-encoder"
       - dependency-name: "wasm-metadata"
       - dependency-name: "wasmparser"
+      # pretty-hex 0.4.3 added a field to a struct that retina 0.4.22
+      # builds by name, so retina stops compiling; hold it until a retina
+      # release builds with it.
+      - dependency-name: "pretty-hex"
+        versions: [">= 0.4.3"]
