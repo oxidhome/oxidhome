@@ -99,6 +99,10 @@ impl Check {
             "pipeline",
             bounds::validate_pipeline_size(p.steps.len(), p.sinks.len()),
         );
+        // Over the bounds the answer is known: don't walk the lists.
+        if self.invalid.is_some() {
+            return;
+        }
         self.source(&p.source);
         for step in &p.steps {
             self.step(step, &p.source);
@@ -151,6 +155,7 @@ impl Check {
                 "plugin-pipe has {} tracks; 1..={MAX_PIPE_TRACKS} allowed",
                 cfg.tracks.len()
             ));
+            return;
         }
         let video = cfg
             .tracks
@@ -270,6 +275,9 @@ impl Check {
                     "inference-tap",
                     bounds::validate_preprocessing_len(tap.preprocessing.len()),
                 );
+                if self.invalid.is_some() {
+                    return;
+                }
                 for pre in &tap.preprocessing {
                     let r = match pre {
                         wit::PreprocessingStep::Resize(s)

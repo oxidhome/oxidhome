@@ -283,7 +283,6 @@ impl Hub {
             queue.resync = queue.units.is_empty();
         }
         inner.consumers.push(Arc::clone(&slot));
-        inner.idle = false;
         // Under the lock, so concurrent changes land in order.
         self.demand.send_replace(inner.consumers.len());
         drop(inner);
@@ -300,17 +299,24 @@ impl Hub {
         drop(inner);
     }
 
-    /// The source went idle: when no consumer is attached, forget the
-    /// cached group and that anything was published, and drop what is
-    /// published until a consumer comes.
-    pub fn reset_idle(&self) {
+    /// Go idle if no consumer is attached: forget the cached group and
+    /// that anything was published, and drop what is published until
+    /// [`Self::set_active`]. Whether it went idle.
+    pub fn try_reset_idle(&self) -> bool {
         let mut inner = self.lock();
-        if inner.consumers.is_empty() {
-            inner.gop = VecDeque::new();
-            inner.gop_bytes = 0;
-            inner.started = false;
-            inner.idle = true;
+        if !inner.consumers.is_empty() {
+            return false;
         }
+        inner.gop = VecDeque::new();
+        inner.gop_bytes = 0;
+        inner.started = false;
+        inner.idle = true;
+        true
+    }
+
+    /// The source is wanted again: take what is published.
+    pub fn set_active(&self) {
+        self.lock().idle = false;
     }
 
     /// How many consumers are attached, as it changes.
@@ -518,19 +524,22 @@ mod tests {
     fn an_idle_hub_drops_late_units() {
         let hub = av_hub();
         hub.publish(&unit(0, 0, true, 1));
-        hub.reset_idle();
+        assert!(hub.try_reset_idle());
         assert!(!hub.started());
         // A late write after the source was released.
         hub.publish(&unit(0, 1, true, 1));
         assert!(!hub.started());
         let mut c = hub.subscribe().unwrap();
         assert_eq!(drain(&mut c), []);
+        // Dropped until the source is wanted again.
         hub.publish(&unit(0, 2, true, 1));
-        assert_eq!(drain(&mut c), [(0, 2)]);
-        // Not while someone watches.
-        hub.reset_idle();
-        hub.publish(&unit(0, 3, false, 1));
+        hub.set_active();
+        hub.publish(&unit(0, 3, true, 1));
         assert_eq!(drain(&mut c), [(0, 3)]);
+        // Not while someone watches.
+        assert!(!hub.try_reset_idle());
+        hub.publish(&unit(0, 4, false, 1));
+        assert_eq!(drain(&mut c), [(0, 4)]);
     }
 
     #[tokio::test]

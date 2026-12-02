@@ -531,7 +531,7 @@ impl MediaState {
         ));
         if plan.on_demand {
             // Nobody watches yet.
-            hub.reset_idle();
+            hub.try_reset_idle();
         }
         let pipeline = Arc::new(Pipeline {
             id: self.registry.next_id.fetch_add(1, Ordering::Relaxed),
@@ -591,9 +591,8 @@ impl Drop for MediaState {
 /// Tell the plugin its pipe source is wanted (`active`) or not.
 fn tell(pipeline: &Pipeline, calls: &MediaCalls, active: bool) {
     pipeline.active.store(active, Ordering::Release);
-    if !active {
-        // Nobody watches: a later viewer gets fresh frames, not these.
-        pipeline.hub.reset_idle();
+    if active {
+        pipeline.hub.set_active();
     }
     calls.push(MediaCall::Demand {
         device: pipeline.device.clone(),
@@ -638,10 +637,14 @@ async fn follow_demand(pipeline: &Pipeline, calls: &MediaCalls, clock: &Clock) {
             tokio::pin!(linger);
             tokio::select! {
                 () = &mut linger => {
-                    // Told before the fired sleep is dropped, so a
-                    // virtual clock settles only after it.
-                    tell(pipeline, calls, false);
-                    break;
+                    // A viewer may have come as it fired: then it stays.
+                    // Idle drops the cache, so a later viewer gets fresh
+                    // frames. Told before the fired sleep is dropped, so
+                    // a virtual clock settles only after it.
+                    if pipeline.hub.try_reset_idle() {
+                        tell(pipeline, calls, false);
+                        break;
+                    }
                 }
                 back = demand.wait_for(|n| *n > 0) => if back.is_err() { return },
             }

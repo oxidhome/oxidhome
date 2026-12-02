@@ -127,16 +127,19 @@ async fn on_demand_pipe_streams_while_watched() {
 
     // The last viewer leaves; ten seconds on, the source is released.
     let clock = host.virtual_clock().unwrap();
+    let timers = clock.pending_timers();
     drop(sink);
     drop(late);
     // Let the demand task start the linger timer.
-    let timers = clock.pending_timers();
+    let mut armed = false;
     for _ in 0..10_000 {
-        if clock.pending_timers() > timers {
+        armed = clock.pending_timers() > timers;
+        if armed {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    assert!(armed, "the linger timer started");
     host.advance(Duration::from_millis(9_999)).await.unwrap();
     assert!(matches!(
         instance.pipeline(&camera).unwrap().status,
