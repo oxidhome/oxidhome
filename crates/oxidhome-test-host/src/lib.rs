@@ -170,6 +170,10 @@ pub mod wit {
     pub use oxidhome_core::host_impl::plugin::oxidhome::plugin::{
         capabilities, devices, events, services, types,
     };
+    /// The `streaming-plugin` world's media types (pipeline
+    /// descriptions and status, as [`crate::TestPluginInstance::pipeline`]
+    /// shows them).
+    pub use oxidhome_core::host_impl::streaming_plugin::oxidhome::plugin::media;
 }
 
 // Compile the README's examples as doctests.

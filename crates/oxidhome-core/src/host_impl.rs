@@ -23,15 +23,14 @@
 //!
 //! ## `with:` mappings
 //!
-//! - **Plugin-defined resources** (`pipeline-handle`, `pipe-writer`,
-//!   `model`) map to the placeholder host structs in this module, and
-//!   `discovery-socket` to the host's socket
-//!   ([`crate::runtime::network::DiscoverySocket`]).
-//!   Phase 9 replaces the media handles with real pipeline state;
-//!   Phase 10 does the same for the inference model. Each world only
-//!   declares the mappings whose interfaces it actually imports —
-//!   `plugin` has none, `streaming-plugin` has the media pair,
-//!   `ai-plugin` has model, and `streaming-ai-plugin` has all three.
+//! - **Plugin-defined resources**: the media ones (`pipeline-handle`,
+//!   `pipe-writer`, `talkback-reader`) map to [`crate::media`]'s host
+//!   types, `discovery-socket` to the host's socket
+//!   ([`crate::runtime::network::DiscoverySocket`]), and `model` to the
+//!   placeholder [`HostModel`] until Phase 10. Each world only declares
+//!   the mappings whose interfaces it actually imports — `plugin` has
+//!   none, `streaming-plugin` the media and discovery ones, `ai-plugin`
+//!   the model, and `streaming-ai-plugin` all of them.
 //! - **WASI imports** are *not* remapped: streaming instances are
 //!   linked against `wasmtime-wasi` / `wasmtime-wasi-http` directly
 //!   (`runtime::network`), so these bindings only type-check. Some
@@ -42,16 +41,6 @@
 //!   functions — bindgen here generates fresh WASI types instead.
 
 #![allow(missing_docs, clippy::all, clippy::pedantic)]
-
-/// Placeholder for a running media pipeline owned by the host. Real
-/// pipeline state lands in Phase 9 (`media::Pipeline`), which must run
-/// the [`crate::native_policy`] checks on a `media-pipeline` before
-/// native code sees it.
-pub struct HostPipelineHandle;
-
-/// Placeholder for a host-side writer feeding a `plugin-pipe` source.
-/// Backed by a tokio mpsc channel in Phase 9.
-pub struct HostPipeWriter;
 
 /// Placeholder for a loaded ML model handle. Real `ort`-backed handle
 /// lands in Phase 10 (`inference::ModelRegistry`), which must run the
@@ -71,8 +60,8 @@ pub mod plugin {
 }
 
 /// Streaming plugin world — adds `host-media` (carries the media
-/// resources) and the WASI imports. Inference is not in this world,
-/// so only the media resources are remapped.
+/// resources), `host-network` and the WASI imports. Inference is not in
+/// this world, so the model resource isn't remapped.
 pub mod streaming_plugin {
     wasmtime::component::bindgen!({
         path: "../../wit",
@@ -81,11 +70,14 @@ pub mod streaming_plugin {
             default: async,
             // Pushing the pollable can fail (the table is capped): a trap.
             "oxidhome:plugin/host-network.[method]discovery-socket.subscribe": async | trappable,
+            // No talkback reader exists on this host; reaching one traps.
+            "oxidhome:plugin/media.[method]talkback-reader.subscribe": async | trappable,
         },
         exports: { default: async },
         with: {
-            "oxidhome:plugin/media.pipeline-handle": super::HostPipelineHandle,
-            "oxidhome:plugin/media.pipe-writer": super::HostPipeWriter,
+            "oxidhome:plugin/media.pipeline-handle": crate::media::PipelineHandle,
+            "oxidhome:plugin/media.pipe-writer": crate::media::PipeWriter,
+            "oxidhome:plugin/media.talkback-reader": crate::media::TalkbackReader,
             "oxidhome:plugin/host-network.discovery-socket": crate::runtime::network::DiscoverySocket,
             // `discovery-socket.subscribe` hands out `wasmtime-wasi`'s
             // pollable, so the host function's resource type matches the
@@ -118,11 +110,14 @@ pub mod streaming_ai_plugin {
         imports: {
             default: async,
             "oxidhome:plugin/host-network.[method]discovery-socket.subscribe": async | trappable,
+            // No talkback reader exists on this host; reaching one traps.
+            "oxidhome:plugin/media.[method]talkback-reader.subscribe": async | trappable,
         },
         exports: { default: async },
         with: {
-            "oxidhome:plugin/media.pipeline-handle": super::HostPipelineHandle,
-            "oxidhome:plugin/media.pipe-writer": super::HostPipeWriter,
+            "oxidhome:plugin/media.pipeline-handle": crate::media::PipelineHandle,
+            "oxidhome:plugin/media.pipe-writer": crate::media::PipeWriter,
+            "oxidhome:plugin/media.talkback-reader": crate::media::TalkbackReader,
             "oxidhome:plugin/host-network.discovery-socket": crate::runtime::network::DiscoverySocket,
             // `discovery-socket.subscribe` hands out `wasmtime-wasi`'s
             // pollable, so the host function's resource type matches the
@@ -181,7 +176,8 @@ mod tests {
                 + host_network::HostDiscoverySocket
                 + media::Host
                 + media::HostPipelineHandle
-                + media::HostPipeWriter,
+                + media::HostPipeWriter
+                + media::HostTalkbackReader,
         {
         }
 

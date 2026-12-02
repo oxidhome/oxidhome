@@ -40,3 +40,8 @@ code sees it:
 - The WIT media and inference types change from strings to typed sources and credential references before Phases
   8–10 ship.
 - The validation rules above are part of the media and inference phases' definition of done.
+- To contain that risk where it's cheap, the release profile keeps `panic = "unwind"`, and the host runs each
+  media pipeline's parsing and task under `catch_unwind`: a panic fails that pipeline only. The same profile strips
+  symbols and uses thin LTO with one codegen unit. On aarch64 macOS the release `oxidhome-core` binary went from
+  52.1 MB (37.3 MB stripped) with the default profile to 30.9 MB with the new one, and 31.1 MB once Phase 9.1's
+  media core landed.

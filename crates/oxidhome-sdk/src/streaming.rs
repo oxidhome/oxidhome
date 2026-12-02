@@ -96,13 +96,6 @@
 //! sockets included), 4 concurrent name lookups and 16 concurrent HTTP
 //! requests.
 
-/// Media pipeline types of the `streaming-plugin` world (`media-pipeline`,
-/// `media-source`, `output-sink`, …), returned from
-/// [`StreamingPlugin::setup_pipeline`].
-pub mod media {
-    pub use crate::bindings::oxidhome::plugin::media::*;
-}
-
 /// Raw WASI bindings of the `streaming-plugin` world's imports, for what
 /// [`std`] doesn't cover (`wasi:http`), and the `wasi:io` streams and
 /// pollables it uses.
@@ -112,17 +105,20 @@ pub mod wasi {
 
 pub mod discovery;
 pub mod http;
+pub mod media;
 
 /// What a `streaming-plugin` world plugin implements on top of
 /// [`Plugin`](crate::Plugin).
 ///
 /// Network access needs nothing here: sockets and HTTP are imports, used
 /// from any [`Plugin`](crate::Plugin) method. The trait carries the
-/// world's extra export.
+/// world's media exports (see [`media`]).
 pub trait StreamingPlugin: crate::Plugin {
-    /// Describe the media pipeline for one of this plugin's devices. The
-    /// host does not call it yet: native pipelines come with media
-    /// support. The default returns an error.
+    /// Describe the media pipeline for `device`, one of this plugin's
+    /// devices with `video-stream` or `audio-stream`. The host calls it
+    /// after the device is registered (or updated) without a pipeline,
+    /// once the registering call returned, and starts what it returns.
+    /// The default returns an error: no pipeline.
     ///
     /// # Errors
     ///
@@ -130,6 +126,14 @@ pub trait StreamingPlugin: crate::Plugin {
     fn setup_pipeline(&mut self, _device: String) -> Result<media::MediaPipeline, String> {
         Err("setup-pipeline is not implemented by this plugin".into())
     }
+
+    /// The pipe source of `device`'s pipeline is wanted (`active`) or
+    /// no longer is. An `always` pipeline is active from its start; an
+    /// `on-demand` one when its first consumer comes, and inactive 10
+    /// seconds after its last one left. Get the pipe writers with
+    /// [`media::pipeline`] and write while active. The default does
+    /// nothing.
+    fn on_demand_change(&mut self, _device: String, _active: bool) {}
 }
 
 #[cfg(test)]

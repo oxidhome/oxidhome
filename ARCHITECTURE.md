@@ -2,7 +2,7 @@
 
 > **Status:** Initial architectural design document — captures the design decisions that shape the codebase. The implementation is in active development; sections explicitly settled, re-scoped, or superseded as the code progresses are flagged inline.
 
-> **Decision records.** Settled cross-cutting decisions, and accepted decisions not implemented yet, are recorded as ADRs in [`docs/adr/`](docs/adr/README.md). Accepted but not yet implemented: in-process native media and inference with strict input validation ([ADR-0002](docs/adr/0002-in-process-native-media-and-inference.md)). One sandbox per script ([ADR-0001](docs/adr/0001-one-sandbox-per-script.md)) is implemented; see Script sandboxes under [Plugin → Plugin](#plugin--plugin-phase-7). Explicit command outcome states ([ADR-0003](docs/adr/0003-explicit-command-outcomes.md)) are implemented; see [Command outcomes (H5)](#command-outcomes-h5).
+> **Decision records.** Settled cross-cutting decisions, and accepted decisions not implemented yet, are recorded as ADRs in [`docs/adr/`](docs/adr/README.md). In-process native media and inference with strict input validation ([ADR-0002](docs/adr/0002-in-process-native-media-and-inference.md)) is partly implemented: media pipelines validate and run passthrough (see [What runs today](#what-runs-today)); inference is not yet implemented. One sandbox per script ([ADR-0001](docs/adr/0001-one-sandbox-per-script.md)) is implemented; see Script sandboxes under [Plugin → Plugin](#plugin--plugin-phase-7). Explicit command outcome states ([ADR-0003](docs/adr/0003-explicit-command-outcomes.md)) are implemented; see [Command outcomes (H5)](#command-outcomes-h5).
 
 ## Mission
 
@@ -65,7 +65,7 @@ The WIT defines multiple worlds, each adding capabilities on top of the previous
 
 Importing a WASI interface does **not** grant access to it. Capabilities are gated by the plugin manifest the user approves at install time. The host enforces network allowlists, filesystem scopes, model access, etc. per instance.
 
-The world an instance runs is the one its manifest's `[plugin] world` names, and it decides what the instance's linker gets. `plugin` and `ai-plugin` instances get only the WASI that libstd needs (`wasi:cli`, `wasi:clocks`, `wasi:io`, `wasi:random`, `wasi:filesystem` with no preopens); a component of theirs that imports `wasi:sockets` or `wasi:http` fails to load. Streaming instances also get `wasi:sockets`, outgoing `wasi:http` and `host-network` (broadcast / multicast discovery and the host's local networks) (Phase 8; see [Network access](#network-access-phase-8)). `host-media` is linked for them too, but answers `unavailable` until media pipelines land.
+The world an instance runs is the one its manifest's `[plugin] world` names, and it decides what the instance's linker gets. `plugin` and `ai-plugin` instances get only the WASI that libstd needs (`wasi:cli`, `wasi:clocks`, `wasi:io`, `wasi:random`, `wasi:filesystem` with no preopens); a component of theirs that imports `wasi:sockets` or `wasi:http` fails to load. Streaming instances also get `wasi:sockets`, outgoing `wasi:http` and `host-network` (broadcast / multicast discovery and the host's local networks) (Phase 8; see [Network access](#network-access-phase-8)). They also get `host-media` and the `streaming` export calls (Phase 9; see [Streaming and media](#streaming-and-media-the-camera-problem)).
 
 ## The device model
 
@@ -131,21 +131,33 @@ Therefore: **WASM plugins describe media pipelines; the host runs them natively*
 
 A streaming plugin's `setup-pipeline` returns a `media-pipeline` describing:
 
-- A **source** — a typed RTSP or HTTP `network-endpoint` the host opens directly (TLS flag, host, port, path, and an optional `credential-ref` naming the instance-config keys that hold the username and password), or a `plugin-pipe` where the plugin produces re-framed bytes. There is no URL string and no local-file source.
+- A **source** — a typed `rtsp`, `http` or `https` `network-endpoint` the host opens directly (host, port, path, and an optional `credential-ref` naming the instance-config keys that hold the username and password; there is no RTSP over TLS), or a `plugin-pipe` of 1–4 tracks (at most one video), each `rtp`, `mpeg-ts` or `elementary-stream` with its codec, that the plugin writes. There is no URL string and no local-file source.
 - A list of **steps** — demux, decode, re-encode, transcode, filter, inference-tap. Containers, codecs, and filters are WIT enums/variants, so the allowlist is the contract.
-- A list of **sinks** — RTSP mount, WebRTC track, HLS mount, recording profile. Sinks are logical names the host places in the plugin instance's own namespace; plugins never pass filesystem paths.
+- A list of **sinks** — RTSP mount, WebRTC track, HLS mount, recording profile, talkback (audio consumers send to the device). Sinks are logical names the host places in the plugin instance's own namespace; plugins never pass filesystem paths.
 - An **activation policy** — on-demand, always-on, motion-triggered
+- An optional **snapshot source** — the camera's own `http` / `https` snapshot URL, or frames of the stream.
 
 ### Native execution policy: in-process, with strict limits
 
 Native media and inference run inside the host process, not in out-of-process workers ([ADR-0002](docs/adr/0002-in-process-native-media-and-inference.md)). The cost of that choice is that a native parser bug can take the daemon down, so the host validates every plugin-controlled value before native code sees it:
 
-- **Network sources.** The host resolves the endpoint's host itself and checks every resolved address — and every redirect hop, at most 5 and never TLS → plaintext — before connecting to exactly the address it checked. Loopback, link-local, and private ranges are denied unless the plugin's grant allows that class; unspecified, multicast, broadcast, and reserved addresses are always denied. IPv6 addresses that embed IPv4 (mapped, NAT64, 6to4) are classified by the embedded address.
+- **Network sources.** The same rules as the instance's own sockets ([Network access](#network-access-phase-8)): the host resolves the endpoint's host itself and checks every resolved address against the granted `[capabilities] network` rules — a `tcp` rule for `rtsp` and `http`, an `https` rule for `https` — before connecting to exactly the address it checked. RTSP runs over TCP only and follows no redirects; HTTP follows at most 5, each checked again, never `https` → `http`.
 - **Names.** Sink names, recording profiles, and model names are `[a-z0-9_-]{1,64}`; model versions are `[A-Za-z0-9.+-]{1,32}` without `..`. None is ever used as a path.
 - **Pipeline bounds.** At most 32 steps, 8 sinks, and 8 preprocessing steps per inference tap; at most 1 MiB per `pipe-writer.write`; frame sizes 1–8192 per side; frame rates finite, in (0, 120].
 - **Tensors.** Rank ≤ 8, every dimension ≥ 1, ≤ 2^26 elements and ≤ 64 MiB per tensor, data length exactly elements × element width, ≤ 16 tensors and ≤ 256 MiB per `infer` call — computed with overflow-checked arithmetic, on inputs and on model outputs.
 
-The WIT `media` and `inference` doc comments are the contract for these rules; `oxidhome_core::native_policy` implements them as unit-tested helpers. They aren't called yet because no pipeline or inference runtime exists — Phases 9 (media) and 10 (inference) run them before handing anything to native code.
+The WIT `media` and `inference` doc comments are the contract for these rules; `oxidhome_core::native_policy` implements them as unit-tested helpers. `media::validate::validate_pipeline` runs every media check on a whole description before anything starts (an `invalid-argument` wins over an `unavailable`); Phase 10 (inference) runs the tensor checks.
+
+### What runs today
+
+The default build is **passthrough only**: no decode, encode, transcode or filter, and nothing a pipeline needs that the build lacks is faked — the description is refused with `unavailable`. Today that leaves `plugin-pipe` sources of `elementary-stream` tracks (H.264, H.265, MJPEG, PCM s16le, G.711) without steps, sinks, snapshots or `motion-triggered`; network sources, RTP and MPEG-TS pipes, every sink and talkback answer `unavailable` until their slices land.
+
+- **Ownership.** A plugin runs pipelines only for its own devices registered with `video-stream` or `audio-stream`, one per device (`start-pipeline`, or `pipeline(device)` for the handle of a running one). Removing the device, or registering it again without a stream, stops its pipeline; so does stopping the instance, which owns them.
+- **Setup and demand.** After a streaming device is registered (or updated) without a pipeline, the supervisor calls the plugin's `setup-pipeline` once the registering call returned, and starts what it returns. It tells the plugin when a pipe source is wanted with `on-demand-change`: at once for `always`, and for `on-demand` when the first consumer comes and 10 s after the last one left. Both calls are queued on the instance and made between its other calls, like event delivery.
+- **Pipes.** `pipeline-handle.pipe(track)` gives one writer per track. The host parses every write at once: an elementary-stream frame becomes an access unit (H.264/H.265 as length-prefixed NAL units with the keyframe flag and parameter sets read from them, and the H.264 frame size from the SPS); a malformed one is refused with `invalid-argument` and the pipeline goes on.
+- **Hub.** Each pipeline fans its access units out to consumers (`Engine::media()`), at most 8, each starting at the cached keyframe group (8 MiB per track, cleared when it overflows). A consumer that falls 16 MiB behind drops back to the next keyframe instead of growing memory.
+- **Fixed ceilings, no knobs.** 16 pipelines per instance, 64 per host (`unavailable` beyond), 8 MiB/s per pipe with an 8 MiB burst (going faster fails the pipeline, not the instance), 1 MiB per write.
+- **Containment.** Parsing and the per-pipeline demand task run under `catch_unwind`, and the release profile keeps `panic = "unwind"`, so a parser panic fails that pipeline (`failed`), never the daemon.
 
 ### How it handles real-world cameras
 

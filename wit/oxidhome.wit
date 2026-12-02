@@ -777,6 +777,7 @@ interface logging {
 /// this host build can't do (e.g. an encoder it lacks) returns
 /// `error::unavailable(...)`.
 interface media {
+  use wasi:io/poll@0.2.0.{pollable};
   use types.{error};
 
   /// Reference to a credential the host holds. A plugin never puts a
@@ -794,29 +795,17 @@ interface media {
     password-key: string,
   }
 
-  /// Transport security for a `network-endpoint`. Together with the
-  /// `media-source` case this fixes the scheme: `rtsp` + `plain` is
-  /// `rtsp://`, `rtsp` + `tls` is `rtsps://`, `http` + `plain` is
-  /// `http://`, `http` + `tls` is `https://`.
-  enum transport-security {
-    plain,
-    /// TLS, with the server certificate verified against the host's
-    /// trust store. There is no "skip verification" mode.
-    tls,
-  }
-
   /// A network location the host connects to on the plugin's behalf.
-  /// The host builds the URL from these parts itself; a plugin can't
-  /// smuggle a scheme, userinfo, or a second authority into it.
+  /// The host builds the URL from these parts and the `media-source` or
+  /// `snapshot-source` case (which fixes the scheme) itself; a plugin
+  /// can't smuggle a scheme, userinfo, or a second authority into it.
   record network-endpoint {
-    security: transport-security,
     /// DNS name (LDH labels, at most 253 bytes, last label not a decimal
     /// or `0x` hex number) or IP literal, with IPv6 written without
     /// brackets or zone id. No scheme, userinfo, port, or path.
     host: string,
-    /// TCP port. `none` uses the scheme default (554 for `rtsp://`,
-    /// 322 for `rtsps://`, 80 for `http://`, 443 for `https://`).
-    /// Port 0 is rejected.
+    /// TCP port. `none` uses the scheme default (554 for `rtsp://`, 80
+    /// for `http://`, 443 for `https://`). Port 0 is rejected.
     port: option<u16>,
     /// Absolute path with an optional `?query`, starting with `/`. At
     /// most 2048 bytes; no whitespace, control characters, or `#`
@@ -828,39 +817,39 @@ interface media {
 
   /// A source of media bytes.
   ///
-  /// **Network policy for `rtsp` / `http`.** The host resolves `host`
-  /// itself and checks every resolved address before it connects, then
-  /// connects to the address it checked (no second lookup, so DNS
-  /// rebinding can't swap it). It repeats the check on every redirect
-  /// hop, follows at most 5 redirects, never lets a redirect leave the
-  /// source's own protocol family (`http` may go to `https`, never to
-  /// another scheme), and never follows one from TLS to plaintext. The
-  /// check:
+  /// **Network policy for `rtsp` / `http` / `https`.** The host connects
+  /// under the instance's granted `[capabilities] network` rules, exactly
+  /// as for a `wasi:sockets` connect or a `wasi:http` request: it
+  /// resolves `host` itself, checks every resolved address against the
+  /// rules, and connects to the address it checked (no second lookup, so
+  /// DNS rebinding can't swap it). `rtsp` and `http` need a `tcp` (or
+  /// `any`) rule covering the address and port, `https` an `https` (or
+  /// `any`) rule. A name rule covers the public addresses the name
+  /// resolved to, and under `.local`, `.lan`, `.home.arpa` or `.internal`
+  /// private ones too; other private addresses, and all loopback and
+  /// link-local ones, need an IP or CIDR rule inside that range. Local
+  /// cameras therefore need a rule naming their address or subnet
+  /// (`tcp://192.168.1.0/24:554`), which the operator grants at install.
   ///
-  /// - always denies unspecified, broadcast, multicast, and reserved
-  ///   addresses (for IPv6, anything outside global unicast `2000::/3`
-  ///   and the classes below, plus special-purpose blocks inside it);
-  /// - denies loopback, link-local, and private addresses (RFC 1918,
-  ///   100.64.0.0/10 shared address space, IPv6 unique-local) unless the
-  ///   plugin's manifest grant allows that address class;
-  /// - classifies IPv6 addresses that carry an IPv4 address (IPv4-mapped,
-  ///   NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) by that IPv4 address.
-  ///
-  /// Local cameras normally sit on a private network, so camera plugins
-  /// ask for the private-address grant at install time and the user
-  /// approves it.
+  /// RTSP runs over TCP only (interleaved RTP), and the host follows no
+  /// RTSP redirects. HTTP follows at most 5 redirects, each a new,
+  /// separately checked connection, never from `https` to `http` and
+  /// never to another scheme.
   ///
   /// There is no local-file source: the host never opens a filesystem
   /// path on a plugin's behalf.
   variant media-source {
-    /// RTSP (`rtsp://` or `rtsps://`).
+    /// RTSP (`rtsp://`).
     rtsp(network-endpoint),
-    /// HTTP (`http://` or `https://`), e.g. MJPEG-over-HTTP or HLS
-    /// pulled from a camera.
+    /// HTTP (`http://`), e.g. MJPEG-over-HTTP pulled from a camera.
     http(network-endpoint),
-    /// Plugin produces bytes via a host-managed pipe. Used for proprietary
-    /// protocols where the plugin must do auth/decryption/re-framing
-    /// before bytes can enter a standard pipeline.
+    /// HTTPS (`https://`). A self-signed certificate on a LAN device is
+    /// trusted on first use, as for `wasi:http`.
+    https(network-endpoint),
+    /// Plugin produces bytes via host-managed pipes, one per track. Used
+    /// for proprietary protocols where the plugin must do
+    /// auth/decryption/re-framing before bytes can enter a standard
+    /// pipeline. The writers come from `pipeline-handle.pipe`.
     plugin-pipe(plugin-pipe-config),
   }
 
@@ -880,27 +869,47 @@ interface media {
 
   /// Framing of the bytes a plugin writes into a `pipe-writer`.
   enum pipe-format {
-    /// RTP packets, one per `pipe-writer.write` call.
+    /// RTP packets (RFC 3550), one per `pipe-writer.write` call.
+    /// Payload formats: H.264 (RFC 6184: single NAL unit, STAP-A,
+    /// FU-A), H.265 (RFC 7798: single NAL unit, AP, FU), G.711
+    /// (`pcm-mulaw`, `pcm-alaw`), Opus (RFC 7587), and AAC (RFC 3640
+    /// `AAC-hbr`). The payload type is not checked: a pipe carries one
+    /// track.
     rtp,
-    /// MPEG transport stream (188-byte packets).
+    /// MPEG transport stream: whole 188-byte packets, any number per
+    /// `write`. The track is the first elementary stream of its codec
+    /// the program map lists: H.264, H.265 or AAC (ADTS).
     mpeg-ts,
-    /// Bare elementary stream of the declared codec (H.264/H.265
-    /// Annex B, concatenated JPEG frames for MJPEG, raw PCM, ...).
+    /// One frame per `pipe-writer.write-frame` call, with its timestamp:
+    /// an H.264/H.265 access unit in Annex B, a JPEG for `mjpeg`, or raw
+    /// samples for `pcm-s16le`, `pcm-mulaw` and `pcm-alaw`.
     elementary-stream,
   }
 
-  record plugin-pipe-config {
+  /// One track of a `plugin-pipe` source.
+  record pipe-track {
     /// Framing the plugin will emit.
     format: pipe-format,
     /// Codec inside that framing.
     codec: media-codec,
-    /// RTP clock rate in Hz. Required when `format` is `rtp`; ignored
-    /// otherwise.
+    /// The track's clock in Hz (8000–192000): the unit of RTP
+    /// timestamps and of `media-frame.pts`. Required for `rtp`. When
+    /// `none`, the clock is 90000 for video and the sample rate (or the
+    /// codec's fixed rate: 8000 for G.711 and G.722, 48000 for Opus) for
+    /// audio. `mpeg-ts` always uses its own 90 kHz clock.
     clock-rate: option<u32>,
-    /// Audio sample rate in Hz (8000–192000). Audio codecs only.
+    /// Audio sample rate in Hz (8000–192000). Audio codecs only;
+    /// required for `aac` and `pcm-s16le`.
     sample-rate: option<u32>,
     /// Audio channel count (1–8). Audio codecs only.
     channels: option<u8>,
+  }
+
+  /// A `plugin-pipe` source: 1–4 tracks (for example H.264 video plus
+  /// G.711 audio from one camera connection), each fed by its own
+  /// `pipe-writer`. At most one track may be video.
+  record plugin-pipe-config {
+    tracks: list<pipe-track>,
   }
 
   /// Container formats the host can demultiplex.
@@ -916,7 +925,10 @@ interface media {
 
   /// A pipeline step the host should apply after the source.
   variant pipeline-step {
-    /// Demux/depacketize the given container.
+    /// Demux/depacketize the given container. It must be the framing
+    /// the source carries: `rtp` for `rtsp`, a track's `pipe-format` for
+    /// `plugin-pipe` (`rtp` or `mpeg-ts`), and `multipart-jpeg`,
+    /// `mpeg-ts`, `matroska`, `mp4` or `flv` for `http` / `https`.
     demux(container-format),
     /// Decode the video. Host may use hardware acceleration.
     decode-video,
@@ -1033,7 +1045,8 @@ interface media {
   /// where and how recordings are stored.
   type recording-profile = string;
 
-  /// What the host should expose this stream as, downstream.
+  /// What the host should expose this stream as, downstream, besides
+  /// the host's own live view. Each sink appears at most once.
   variant output-sink {
     /// Mount on the host's RTSP server under the instance namespace.
     rtsp(sink-name),
@@ -1043,6 +1056,11 @@ interface media {
     hls(sink-name),
     /// Record to host-managed storage using the named profile.
     record-to-storage(recording-profile),
+    /// The plugin accepts audio from consumers (two-way audio to a
+    /// camera speaker) in this codec, read with
+    /// `pipeline-handle.talkback`. Sending it is a device command:
+    /// consumers need `device.command` on the device.
+    talkback(audio-codec),
   }
 
   enum activation-policy {
@@ -1054,6 +1072,18 @@ interface media {
     motion-triggered,
   }
 
+  /// Where the host takes still images of the stream from.
+  variant snapshot-source {
+    /// The camera's own snapshot URL over `http://`, under the same
+    /// network policy as a `media-source::http`.
+    http(network-endpoint),
+    /// The same over `https://`.
+    https(network-endpoint),
+    /// From the stream itself: the last JPEG of an MJPEG track, or the
+    /// last keyframe of an H.264/H.265 track.
+    from-stream,
+  }
+
   /// Full pipeline description the plugin hands to the host. At most 32
   /// `steps` and 8 `sinks`.
   record media-pipeline {
@@ -1061,23 +1091,86 @@ interface media {
     steps: list<pipeline-step>,
     sinks: list<output-sink>,
     activation: activation-policy,
+    snapshot: option<snapshot-source>,
   }
 
-  /// A handle to a running pipeline the host owns.
+  /// Where a pipeline is in its life.
+  variant pipeline-status {
+    /// Started; no media has arrived yet.
+    starting,
+    /// Media is flowing.
+    running,
+    /// An `on-demand` pipeline with no consumers.
+    idle,
+    /// The pipeline stopped on an error (a broken ceiling, a host
+    /// fault). `update` restarts it.
+    failed(string),
+    /// `stop` was called, or the device was removed.
+    stopped,
+  }
+
+  /// One frame with its timestamp, for `elementary-stream` tracks and
+  /// talkback audio.
+  record media-frame {
+    /// Presentation time in the track's clock units (see
+    /// `pipe-track.clock-rate`).
+    pts: u64,
+    /// The frame can be decoded on its own (an IDR or IRAP access unit,
+    /// any JPEG or audio frame). For H.264 and H.265 the host reads it
+    /// from the NAL units instead.
+    keyframe: bool,
+    /// At most 1 MiB.
+    data: list<u8>,
+  }
+
+  /// A handle to the pipeline the host runs for one device. Dropping the
+  /// handle doesn't stop the pipeline; `stop` does, and so do removing
+  /// the device and stopping the instance.
   resource pipeline-handle {
+    /// Stop the pipeline. Its pipe writers fail from then on.
     stop: func();
+    /// Replace the pipeline's description and restart it (also after
+    /// `failed`). Validated like `start-pipeline`; on an error the
+    /// running pipeline is left as it was. Open pipe writers fail
+    /// after a successful update: take new ones.
     update: func(pipeline: media-pipeline) -> result<_, error>;
+    /// The writer for track `track` (0-based) of this pipeline's
+    /// `plugin-pipe` source. One live writer per track:
+    /// `invalid-argument` while another is open, and for a track the
+    /// source doesn't have or a source that isn't a pipe.
+    pipe: func(track: u8) -> result<pipe-writer, error>;
+    /// Where the pipeline is.
+    status: func() -> pipeline-status;
+    /// The reader for consumer audio when the pipeline has a
+    /// `talkback` sink, `none` otherwise. `unavailable` on a host
+    /// without talkback (it needs WebRTC).
+    talkback: func() -> result<option<talkback-reader>, error>;
   }
 
-  /// A writer for a plugin-pipe source. Plugin writes pre-framed bytes
-  /// into this; the host's pipeline consumes them.
+  /// A writer for one track of a `plugin-pipe` source. The host parses
+  /// what it is given at once, so a malformed unit is refused here
+  /// (`invalid-argument`; the pipeline goes on). Once the pipeline
+  /// stopped, failed or was updated, every call answers `unavailable`.
+  /// Each pipe takes at most 8 MiB/s (averaged, with a burst of 8 MiB);
+  /// going faster fails the pipeline.
   resource pipe-writer {
-    /// Write a chunk of pre-framed bytes (matching the format declared in
-    /// the plugin-pipe-config). At most 1 MiB per call. Returns bytes
-    /// written.
+    /// Write a chunk of pre-framed bytes (`rtp` or `mpeg-ts` tracks):
+    /// one RTP packet, or whole 188-byte TS packets. At most 1 MiB per
+    /// call. Returns bytes written.
     write: func(data: list<u8>) -> result<u64, error>;
-    /// Signal end-of-stream and close.
+    /// Write one frame (`elementary-stream` tracks).
+    write-frame: func(frame: media-frame) -> result<_, error>;
+    /// Signal end-of-stream and close. Dropping the writer closes it.
     close: func();
+  }
+
+  /// Audio consumers send to the device (a `talkback` sink).
+  resource talkback-reader {
+    /// Up to `max` queued frames, without blocking.
+    read: func(max: u32) -> result<list<media-frame>, error>;
+    /// Ready when a frame is queued. A child of the reader: drop it
+    /// first.
+    subscribe: func() -> pollable;
   }
 }
 
@@ -1670,22 +1763,27 @@ interface host-network {
 
 /// Media pipeline orchestration. Imported only by the streaming worlds —
 /// reachability is what gives the standard `plugin` world its no-raw-I/O
-/// guarantee. Capability is still gated by the manifest at the call site.
+/// guarantee. A plugin runs pipelines only for its own streaming
+/// devices, and network sources only under its granted `network` rules.
 interface host-media {
   use types.{device-id, error};
-  use media.{media-pipeline, pipeline-handle, plugin-pipe-config, pipe-writer};
+  use media.{media-pipeline, pipeline-handle};
 
-  /// Hand a pipeline description to the host. Host runs it natively.
+  /// Validate `pipeline` and start it for `device`, which must be a
+  /// device this instance registered with the `video-stream` or
+  /// `audio-stream` capability, and must not have a pipeline already
+  /// (use `pipeline` and `update`). At most 16 pipelines per instance
+  /// and 64 per host run at once; past that the call fails with
+  /// `unavailable`.
   start-pipeline: func(
     device: device-id,
     pipeline: media-pipeline,
   ) -> result<pipeline-handle, error>;
 
-  /// Open a writer for a plugin-pipe source. Used when the plugin produces
-  /// re-framed bytes from a proprietary protocol.
-  open-pipe: func(
-    config: plugin-pipe-config,
-  ) -> result<pipe-writer, error>;
+  /// A handle to the pipeline running for `device`, whether the plugin
+  /// started it or the host did from `setup-pipeline`. `not-found` when
+  /// the device has none.
+  pipeline: func(device: device-id) -> result<pipeline-handle, error>;
 }
 
 
@@ -1752,9 +1850,23 @@ interface streaming {
   use types.{device-id};
   use media.{media-pipeline};
 
-  /// Plugin sets up its media pipeline(s) for a given device. Called by
-  /// the host after device registration when streaming is needed.
+  /// Describe the media pipeline for one of this plugin's devices. The
+  /// host calls it after the plugin registers (or updates) a device with
+  /// the `video-stream` or `audio-stream` capability that has no
+  /// pipeline yet, once the call that registered it has returned, and
+  /// starts what it returns as `host-media::start-pipeline` would. An
+  /// error means "no pipeline for this device"; the host logs it and
+  /// doesn't ask again until the device is registered again.
   setup-pipeline: func(device: device-id) -> result<media-pipeline, string>;
+
+  /// A pipeline with a `plugin-pipe` source needs data (`active`), or
+  /// doesn't any more. An `always` pipeline is active from the start;
+  /// an `on-demand` one becomes active when its first consumer arrives,
+  /// and inactive 10 seconds after its last one left. The plugin then
+  /// opens (or closes) the device's pipe writers: `host-media::pipeline`
+  /// gives the handle. Not called for pipelines whose source the host
+  /// opens itself, nor when the pipeline stops.
+  on-demand-change: func(device: device-id, active: bool);
 }
 
 /// Streaming plugin world — extends the standard world with WASI

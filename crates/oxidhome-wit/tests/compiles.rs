@@ -41,7 +41,7 @@ mod plugin_world {
 mod streaming_plugin_world {
     use oxidhome_wit::streaming_plugin::oxidhome::plugin::media::{
         ActivationPolicy, ContainerFormat, CredentialRef, FrameSize, MediaPipeline, MediaSource,
-        NetworkEndpoint, OutputSink, PipelineStep, TransportSecurity, VideoFilter,
+        NetworkEndpoint, OutputSink, PipelineStep, SnapshotSource, VideoFilter,
     };
 
     /// H7: sources are typed endpoints with credential references and
@@ -50,7 +50,6 @@ mod streaming_plugin_world {
     fn streaming_types_resolve() {
         let pipeline = MediaPipeline {
             source: MediaSource::Rtsp(NetworkEndpoint {
-                security: TransportSecurity::Tls,
                 host: "camera.lan".to_string(),
                 port: None,
                 path: "/stream1".to_string(),
@@ -69,6 +68,7 @@ mod streaming_plugin_world {
             ],
             sinks: vec![OutputSink::Rtsp("main".to_string()), OutputSink::Webrtc],
             activation: ActivationPolicy::OnDemand,
+            snapshot: Some(SnapshotSource::FromStream),
         };
         assert_eq!(pipeline.sinks.len(), 2);
     }

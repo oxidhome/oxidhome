@@ -487,6 +487,10 @@ pub struct PluginState {
     /// The engine clock: event receive times and the projection's
     /// `received_ms` (see [`crate::clock`]).
     pub(crate) clock: crate::clock::Clock,
+    /// Phase 9: the instance's media pipelines, and the `streaming`
+    /// export calls owed to it (streaming worlds only). Dropped with the
+    /// store, which stops every pipeline.
+    pub(crate) media: crate::media::pipeline::MediaState,
 }
 
 impl PluginState {
@@ -552,6 +556,7 @@ impl PluginState {
             None,
             clock.clone(),
         ));
+        let wake = Arc::new(tokio::sync::Notify::new());
         Self {
             instance_id,
             installation_uuid,
@@ -574,7 +579,11 @@ impl PluginState {
             manifest,
             actor,
             config,
-            wake: Arc::new(tokio::sync::Notify::new()),
+            media: crate::media::pipeline::MediaState::new(
+                Arc::new(crate::media::MediaRegistry::new()),
+                Arc::clone(&wake),
+            ),
+            wake,
             limits,
             log_rate,
             sandbox: None,
@@ -634,6 +643,14 @@ impl PluginState {
         // outside the guest's memory ceiling; bound how many there are.
         self.table
             .set_max_capacity(super::network::MAX_TABLE_ENTRIES);
+        self
+    }
+
+    /// Phase 9: run media pipelines under the engine's registry (its
+    /// host-wide ceiling, and consumers looking pipelines up by device).
+    #[must_use]
+    pub(crate) fn with_media(mut self, registry: Arc<crate::media::MediaRegistry>) -> Self {
+        self.media = crate::media::pipeline::MediaState::new(registry, Arc::clone(&self.wake));
         self
     }
 
@@ -1117,6 +1134,7 @@ impl host_devices::Host for PluginState {
         // `Unavailable` — the plugin can retry after removing
         // some devices.
         let existed = self.devices.get_any(&would_be_id).is_some();
+        let streams = super::media::streams(&info.capabilities);
         let id =
             match self
                 .devices
@@ -1134,6 +1152,7 @@ impl host_devices::Host for PluginState {
                     // a `remove-device`.
                     if existed && self.devices.get_any(&would_be_id).is_none() {
                         self.device_state.mark_device_stale(&would_be_id);
+                        self.media.stop(&would_be_id);
                     }
                     return Err(err);
                 }
@@ -1166,6 +1185,7 @@ impl host_devices::Host for PluginState {
             device_id = %id,
             "registered device"
         );
+        self.media_device_changed(&id, streams);
         Ok(id)
     }
 
@@ -1212,15 +1232,18 @@ impl host_devices::Host for PluginState {
             .filter(|name| !(unit_changed && name == "sensor"))
             .filter(|name| !(position_dropped && name == "opener"))
             .collect();
+        let streams = super::media::streams(&info.capabilities);
         let outcome = self.devices.update(&self.instance_id, &id, info);
         if outcome.is_ok() {
             self.device_state
                 .reconcile_capabilities(&id, &live_capabilities);
+            self.media_device_changed(&id, streams);
         } else if old.is_some() && self.devices.get_any(&id).is_none() {
             // A refused floor write dropped the device (fail closed);
             // its state goes stale like a `remove-device`. Only then:
             // an ordinary `NotFound` mustn't sweep the projection.
             self.device_state.mark_device_stale(&id);
+            self.media.stop(&id);
         }
         outcome
     }
@@ -1236,6 +1259,7 @@ impl host_devices::Host for PluginState {
             // uninstall-locked) and its state is someone else's
             // to sweep.
             self.device_state.mark_device_stale(&id);
+            self.media.stop(&id);
             tracing::debug!(
                 instance_id = %self.instance_id,
                 device_id = %id,

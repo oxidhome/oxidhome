@@ -380,6 +380,7 @@ interface logging {
 }
 
 interface media {
+  use wasi:io/poll@0.2.0.{pollable};
   use types.{error};
 
   record credential-ref {
@@ -387,13 +388,7 @@ interface media {
     password-key: string,
   }
 
-  enum transport-security {
-    plain,
-    tls,
-  }
-
   record network-endpoint {
-    security: transport-security,
     host: string,
     port: option<u16>,
     path: string,
@@ -429,7 +424,7 @@ interface media {
     elementary-stream,
   }
 
-  record plugin-pipe-config {
+  record pipe-track {
     format: pipe-format,
     codec: media-codec,
     clock-rate: option<u32>,
@@ -437,9 +432,14 @@ interface media {
     channels: option<u8>,
   }
 
+  record plugin-pipe-config {
+    tracks: list<pipe-track>,
+  }
+
   variant media-source {
     rtsp(network-endpoint),
     http(network-endpoint),
+    https(network-endpoint),
     plugin-pipe(plugin-pipe-config),
   }
 
@@ -529,6 +529,7 @@ interface media {
     webrtc,
     hls(sink-name),
     record-to-storage(recording-profile),
+    talkback(audio-codec),
   }
 
   enum activation-policy {
@@ -537,21 +538,51 @@ interface media {
     motion-triggered,
   }
 
+  variant snapshot-source {
+    http(network-endpoint),
+    https(network-endpoint),
+    from-stream,
+  }
+
   record media-pipeline {
     source: media-source,
     steps: list<pipeline-step>,
     sinks: list<output-sink>,
     activation: activation-policy,
+    snapshot: option<snapshot-source>,
+  }
+
+  variant pipeline-status {
+    starting,
+    running,
+    idle,
+    failed(string),
+    stopped,
+  }
+
+  record media-frame {
+    pts: u64,
+    keyframe: bool,
+    data: list<u8>,
   }
 
   resource pipeline-handle {
     stop: func();
     update: func(pipeline: media-pipeline) -> result<_, error>;
+    pipe: func(track: u8) -> result<pipe-writer, error>;
+    status: func() -> pipeline-status;
+    talkback: func() -> result<option<talkback-reader>, error>;
   }
 
   resource pipe-writer {
     write: func(data: list<u8>) -> result<u64, error>;
+    write-frame: func(frame: media-frame) -> result<_, error>;
     close: func();
+  }
+
+  resource talkback-reader {
+    read: func(max: u32) -> result<list<media-frame>, error>;
+    subscribe: func() -> pollable;
   }
 }
 
@@ -766,11 +797,11 @@ interface host-network {
 
 interface host-media {
   use types.{device-id, error};
-  use media.{media-pipeline, pipeline-handle, plugin-pipe-config, pipe-writer};
+  use media.{media-pipeline, pipeline-handle};
 
   start-pipeline: func(device: device-id, pipeline: media-pipeline) -> result<pipeline-handle, error>;
 
-  open-pipe: func(config: plugin-pipe-config) -> result<pipe-writer, error>;
+  pipeline: func(device: device-id) -> result<pipeline-handle, error>;
 }
 
 interface streaming {
@@ -778,6 +809,8 @@ interface streaming {
   use media.{media-pipeline};
 
   setup-pipeline: func(device: device-id) -> result<media-pipeline, string>;
+
+  on-demand-change: func(device: device-id, active: bool);
 }
 
 world plugin {
@@ -808,9 +841,9 @@ world plugin {
 }
 world streaming-plugin {
   import types;
+  import wasi:io/poll@0.2.0;
   import media;
   import host-media;
-  import wasi:io/poll@0.2.0;
   import wasi:sockets/network@0.2.0;
   import host-network;
   import wasi:sockets/instance-network@0.2.0;
@@ -879,9 +912,9 @@ world ai-plugin {
 world streaming-ai-plugin {
   import types;
   import inference;
+  import wasi:io/poll@0.2.0;
   import media;
   import host-media;
-  import wasi:io/poll@0.2.0;
   import wasi:sockets/network@0.2.0;
   import host-network;
   import wasi:sockets/instance-network@0.2.0;

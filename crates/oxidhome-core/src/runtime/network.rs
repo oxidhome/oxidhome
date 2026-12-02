@@ -10,8 +10,7 @@
 //! - `streaming-plugin` / `streaming-ai-plugin`: the above plus
 //!   `wasi:sockets/*`, `wasi:http/{types,outgoing-handler}`,
 //!   `host-network`, and the
-//!   `host-media` / `media` imports (placeholders until media pipelines
-//!   exist).
+//!   `host-media` / `media` imports (`runtime::media`).
 //!
 //! Every network operation of a streaming instance is decided by its
 //! [`NetworkPolicy`] (see [`policy`] for the rules):
@@ -138,7 +137,7 @@ pub(crate) fn add_wasi_to_linker(
         sockets::add_sockets(linker)?;
         http::add_to_linker(linker)?;
         discovery::add_to_linker(linker)?;
-        super::media_placeholder::add_to_linker(linker)?;
+        super::media::add_to_linker(linker)?;
     }
     Ok(())
 }

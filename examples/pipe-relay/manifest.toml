@@ -1,0 +1,28 @@
+manifest_version = 1
+
+[plugin]
+id = "example.pipe-relay"
+name = "Pipe Relay"
+version = "0.1.0"
+authors = ["The OxidHome Contributors"]
+description = "A camera whose bundled clip is piped into a host media pipeline (streaming-plugin world)."
+source = "https://github.com/oxidhome/oxidhome/tree/main/examples/pipe-relay"
+license = "MIT OR Apache-2.0"
+keywords = ["example", "media", "camera"]
+world = "streaming-plugin"
+sdk_version = "0.1.0"
+
+[runtime]
+wasm = "target/wasm32-wasip2/debug/pipe_relay.wasm"
+# One video frame (the clip runs at 10 fps) and 100 ms of audio per tick.
+tick_interval_ms = 100
+
+[capabilities]
+# A camera with sound. A plugin-pipe source needs no network rule.
+declares_devices = ["video-stream", "audio-stream"]
+
+[config.always]
+# `false`: the plugin writes only while someone watches (`on-demand`).
+type = "bool"
+default = false
+description = "Keep the stream running without viewers."

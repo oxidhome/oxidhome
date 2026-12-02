@@ -113,6 +113,19 @@ pub fn run_setup_pipeline<P: crate::StreamingPlugin>(
     })
 }
 
+#[cfg(feature = "streaming-plugin")]
+pub fn run_on_demand_change<P: crate::StreamingPlugin>(
+    cell: &'static std::thread::LocalKey<RefCell<Option<P>>>,
+    device: String,
+    active: bool,
+) {
+    cell.with(|cell| {
+        if let Option::Some(p) = cell.borrow_mut().as_mut() {
+            crate::StreamingPlugin::on_demand_change(p, device, active);
+        }
+    });
+}
+
 /// The world-level `Guest` impl shared by every world: the lifecycle,
 /// event, command, and tick exports, delegating to the dispatch helpers
 /// above through the thread-local `$cell`.
@@ -235,7 +248,8 @@ macro_rules! plugin {
 
 /// Exports a [`StreamingPlugin`](crate::StreamingPlugin) type as the
 /// component's `streaming-plugin` world implementation: everything
-/// [`plugin!`](crate::plugin) exports, plus `setup-pipeline`.
+/// [`plugin!`](crate::plugin) exports, plus `setup-pipeline` and
+/// `on-demand-change`.
 ///
 /// Needs the SDK's `streaming-plugin` feature and
 /// `world = "streaming-plugin"` in the manifest.
@@ -273,6 +287,14 @@ macro_rules! streaming_plugin {
                     $crate::__private::String,
                 > {
                     $crate::__private::run_setup_pipeline::<$ty>(&__OXIDHOME_PLUGIN, device)
+                }
+
+                fn on_demand_change(device: $crate::__private::String, active: bool) {
+                    $crate::__private::run_on_demand_change::<$ty>(
+                        &__OXIDHOME_PLUGIN,
+                        device,
+                        active,
+                    );
                 }
             }
 
