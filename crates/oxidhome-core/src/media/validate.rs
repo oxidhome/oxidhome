@@ -67,6 +67,24 @@ pub enum Scheme {
     Rtsp,
 }
 
+/// Every `credential-ref` of `pipeline`: its source's and its snapshot's.
+pub fn credential_refs(pipeline: &wit::MediaPipeline) -> impl Iterator<Item = &wit::CredentialRef> {
+    let source = match &pipeline.source {
+        wit::MediaSource::Rtsp(ep) | wit::MediaSource::Http(ep) | wit::MediaSource::Https(ep) => {
+            Some(ep)
+        }
+        wit::MediaSource::PluginPipe(_) => None,
+    };
+    let snapshot = match &pipeline.snapshot {
+        Some(wit::SnapshotSource::Http(ep) | wit::SnapshotSource::Https(ep)) => Some(ep),
+        _ => None,
+    };
+    source
+        .into_iter()
+        .chain(snapshot)
+        .filter_map(|ep| ep.credential.as_ref())
+}
+
 /// Check `pipeline` and, when this build can run it, say how.
 ///
 /// # Errors

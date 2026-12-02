@@ -36,6 +36,14 @@ pub(crate) enum Mode {
     Redirect(String),
     /// Answer `DESCRIBE` with a body of this many bytes.
     Oversized(usize),
+    /// Ask for basic auth, then answer with the request (and the
+    /// credentials it carries, decoded) as a broken SDP.
+    Echo,
+    /// Serve the clip as a live555 version with the TCP teardown bug,
+    /// naming this `Content-Base`.
+    Live555(String),
+    /// Answer `DESCRIBE` with this SDP.
+    Sdp(String),
 }
 
 /// A running server.
@@ -78,13 +86,13 @@ pub(crate) fn access_units() -> Vec<Vec<&'static [u8]>> {
     units
 }
 
-fn sdp(addr: SocketAddr) -> String {
+fn sdp(addr: SocketAddr, tool: &str) -> String {
     let b64 = |nal: &[u8]| base64::engine::general_purpose::STANDARD.encode(nal);
     let first = &access_units()[0];
     let sps = first.iter().find(|n| n[0] & 0x1f == 7).expect("sps");
     let pps = first.iter().find(|n| n[0] & 0x1f == 8).expect("pps");
     format!(
-        "v=0\r\no=- 0 0 IN IP4 {ip}\r\ns=clip\r\nt=0 0\r\n\
+        "v=0\r\no=- 0 0 IN IP4 {ip}\r\ns=clip\r\nt=0 0\r\n{tool}\
          m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
          a=fmtp:96 packetization-mode=1;sprop-parameter-sets={},{}\r\na=control:trackID=0\r\n\
          m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:trackID=1\r\n\
@@ -189,6 +197,7 @@ fn media() -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_lines)] // One answer per request and mode.
 async fn serve(mut stream: TcpStream, mode: Mode, log: Arc<Mutex<Vec<String>>>) {
     let addr = stream.local_addr().expect("addr");
     let mut buf = Vec::new();
@@ -211,6 +220,27 @@ async fn serve(mut stream: TcpStream, mode: Mode, log: Arc<Mutex<Vec<String>>>) 
                 "Content-Type: application/sdp\r\n",
                 &vec![b'a'; *len],
             ),
+            ("DESCRIBE", Mode::Echo) => match header(&head, "Authorization") {
+                None => reply(
+                    &cseq,
+                    "401 Unauthorized",
+                    "WWW-Authenticate: Basic realm=\"echo\"\r\n",
+                    b"",
+                ),
+                Some(auth) => {
+                    let token = auth.strip_prefix("Basic ").unwrap_or_default();
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(token)
+                        .unwrap_or_default();
+                    let body = format!("x={head} {}", String::from_utf8_lossy(&decoded));
+                    reply(
+                        &cseq,
+                        "200 OK",
+                        "Content-Type: application/sdp\r\n",
+                        body.as_bytes(),
+                    )
+                }
+            },
             ("DESCRIBE", Mode::Digest { user, password })
                 if !authorized(&head, &method, user, password) =>
             {
@@ -221,11 +251,23 @@ async fn serve(mut stream: TcpStream, mode: Mode, log: Arc<Mutex<Vec<String>>>) 
                     b"",
                 )
             }
+            ("DESCRIBE", Mode::Sdp(body)) => reply(
+                &cseq,
+                "200 OK",
+                "Content-Type: application/sdp\r\n",
+                body.as_bytes(),
+            ),
+            ("DESCRIBE", Mode::Live555(base)) => reply(
+                &cseq,
+                "200 OK",
+                &format!("Content-Type: application/sdp\r\nContent-Base: {base}\r\n"),
+                sdp(addr, "a=tool:LIVE555 Streaming Media v2016.01.01\r\n").as_bytes(),
+            ),
             ("DESCRIBE", _) => reply(
                 &cseq,
                 "200 OK",
                 &format!("Content-Type: application/sdp\r\nContent-Base: rtsp://{addr}/clip/\r\n"),
-                sdp(addr).as_bytes(),
+                sdp(addr, "").as_bytes(),
             ),
             ("SETUP", _) => {
                 let channel = if uri.ends_with("trackID=1") { 2 } else { 0 };

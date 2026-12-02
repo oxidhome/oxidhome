@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use retina::client::{
-    InitialTimestampPolicy, PacketItem, PlayOptions, Session, SessionOptions, SetupOptions,
-    TcpTransportOptions, TeardownPolicy, Transport,
+    InitialSequenceNumberPolicy, InitialTimestampPolicy, PacketItem, PlayOptions, Session,
+    SessionOptions, SetupOptions, TcpTransportOptions, TeardownPolicy, Transport,
 };
 use retina::codec::{ParametersRef, VideoParametersCodec};
 
@@ -68,16 +68,24 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<std::convert::Infal
         let _ = tokio::time::timeout_at(expires, source.group.await_stale_sessions(&stale)).await;
     }
     let started = tokio::time::Instant::now();
-    let (mut session, mut tracks) = tokio::time::timeout(CONNECT_TIMEOUT, connect(source))
-        .await
-        .map_err(|_| format!("rtsp: no go-ahead within {CONNECT_TIMEOUT:?}"))??;
+    let (mut session, mut tracks) =
+        tokio::time::timeout(CONNECT_TIMEOUT, connect(source, started + CONNECT_TIMEOUT))
+            .await
+            .map_err(|_| format!("rtsp: no go-ahead within {CONNECT_TIMEOUT:?}"))??;
     hub.set_tracks(tracks.iter().map(|t| t.ingest.params().clone()).collect());
     let mut deadline = started + FRAME_TIMEOUT;
     let mut units = Vec::new();
     loop {
+        // Checked before each read too: a server whose packets never make
+        // a unit keeps the stream ready, and a timer polled after a ready
+        // read would never fire.
+        let stalled = || format!("rtsp: no media for {FRAME_TIMEOUT:?}");
+        if tokio::time::Instant::now() >= deadline {
+            return Err(stalled());
+        }
         let item = tokio::time::timeout_at(deadline, session.next())
             .await
-            .map_err(|_| format!("rtsp: no media for {FRAME_TIMEOUT:?}"))?;
+            .map_err(|_| stalled())?;
         let packet = match item {
             None => return Err("rtsp: the server ended the session".into()),
             Some(Err(e)) => return Err(format!("rtsp: {e}")),
@@ -102,9 +110,11 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<std::convert::Infal
 }
 
 /// Check the endpoint's addresses, then describe, set up and play the
-/// stream at the first one that answers.
+/// stream at the first one that answers, each address getting an equal
+/// share of the time left before `deadline`.
 async fn connect(
     source: &NetworkSource,
+    deadline: tokio::time::Instant,
 ) -> Result<(Session<retina::client::Playing>, Vec<Track>), String> {
     let endpoint = &source.plan.endpoint;
     let port = endpoint.port.unwrap_or(DEFAULT_PORT);
@@ -127,14 +137,18 @@ async fn connect(
         .credentials()?
         .map(|(username, password)| retina::client::Credentials { username, password });
     let mut last = String::new();
-    for addr in addrs {
+    let count = addrs.len();
+    for (i, addr) in addrs.into_iter().enumerate() {
         // Built from the checked address and the validated path: retina
         // connects to the URL's host, and there is no name to look up.
         let url = url::Url::parse(&format!("rtsp://{addr}{}", endpoint.path))
             .map_err(|e| format!("rtsp: bad path: {e}"))?;
-        match play(source, url, creds.clone()).await {
-            Ok(playing) => return Ok(playing),
-            Err(e) => last = format!("rtsp: {e}"),
+        let left = u32::try_from(count - i).unwrap_or(u32::MAX);
+        let share = deadline.saturating_duration_since(tokio::time::Instant::now()) / left;
+        match tokio::time::timeout(share, play(source, url, creds.clone())).await {
+            Ok(Ok(playing)) => return Ok(playing),
+            Ok(Err(e)) => last = format!("rtsp: {e}"),
+            Err(_) => last = format!("rtsp: {addr} didn't answer in time"),
         }
     }
     Err(last)
@@ -187,10 +201,14 @@ async fn play(
             .await
             .map_err(text)?;
     }
-    // The host times the packets itself: the server's `RTP-Info` isn't
-    // needed.
+    // The host times and orders the packets itself: the server's
+    // `RTP-Info` isn't needed (and some cameras get it wrong).
     let session = session
-        .play(PlayOptions::default().initial_timestamp(InitialTimestampPolicy::Ignore))
+        .play(
+            PlayOptions::default()
+                .initial_timestamp(InitialTimestampPolicy::Ignore)
+                .initial_seq(InitialSequenceNumberPolicy::Ignore),
+        )
         .await
         .map_err(text)?;
     Ok((session, tracks))
@@ -260,15 +278,15 @@ fn track_plan(stream: &retina::client::Stream) -> Option<TrackPlan> {
     }
     let audio = !codec.is_video();
     let channels = match stream.channels() {
-        None => None,
-        Some(n) => Some(u8::try_from(n.get()).ok().filter(|n| (1..=8).contains(n))?),
+        Some(n) if audio => Some(u8::try_from(n.get()).ok().filter(|n| (1..=8).contains(n))?),
+        _ => None,
     };
     Some(TrackPlan {
         framing: Framing::Rtp,
         codec,
         clock_rate,
         sample_rate: audio.then_some(clock_rate),
-        channels: if audio { channels } else { None },
+        channels,
     })
 }
 
@@ -483,6 +501,64 @@ mod tests {
         let server = Server::start(Mode::Oversized(MAX_MESSAGE_BYTES - 1024)).await;
         let why = take(&loopback(&server), 1).await.unwrap_err();
         assert!(!why.contains("max_message_size"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn reasons_never_carry_the_credentials() {
+        let server = Server::start(Mode::Echo).await;
+        let mut echoed = loopback(&server);
+        // A plain string field works as a password too.
+        let mut config = (*echoed.env.config).clone();
+        config.insert(
+            "password".into(),
+            ConfigValue::String("plain-Passw0rd".into()),
+        );
+        echoed.env.config = Arc::new(config);
+        let why = take(&echoed, 1).await.unwrap_err();
+        // The server got (and echoed) them; the reason doesn't keep them.
+        assert!(server.requests()[1].contains("Basic YWRtaW46cGxhaW4tUGFzc3cwcmQ="));
+        assert!(why.contains("Authorization"), "{why}");
+        assert!(!why.contains("plain-Passw0rd"), "{why}");
+        assert!(!why.contains("YWRtaW46cGxhaW4tUGFzc3cwcmQ="), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_live555_server_with_the_teardown_bug_gets_no_teardown() {
+        // The server names another host as its base: retina's teardown
+        // retries would connect there, unchecked.
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("rtsp://{}/clip/", elsewhere.local_addr().unwrap());
+        let server = Server::start(Mode::Live555(base)).await;
+        let source = loopback(&server);
+        let (units, _) = take(&source, 1).await.unwrap();
+        assert!(units[0].keyframe);
+        // `take` dropped the session; give a teardown time to happen.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let methods: Vec<String> = server
+            .requests()
+            .iter()
+            .map(|r| r.split_whitespace().next().unwrap().to_owned())
+            .collect();
+        assert_eq!(methods[..2], ["DESCRIBE", "DESCRIBE"], "described again");
+        assert!(!methods.contains(&"TEARDOWN".to_owned()), "{methods:?}");
+        let connected = tokio::time::timeout(std::time::Duration::ZERO, elsewhere.accept()).await;
+        assert!(connected.is_err(), "nothing connects to the named base");
+    }
+
+    #[tokio::test]
+    async fn a_server_with_no_usable_stream_fails_the_source() {
+        let server = Server::start(Mode::Sdp(
+            "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n\
+             m=video 0 RTP/AVP 26\r\na=rtpmap:26 JPEG/90000\r\na=control:trackID=0\r\n"
+                .into(),
+        ))
+        .await;
+        let why = take(&loopback(&server), 1).await.unwrap_err();
+        assert!(
+            why.contains("no stream this host takes (video/jpeg)"),
+            "{why}"
+        );
+        assert_eq!(server.requests().len(), 1, "nothing set up");
     }
 
     #[tokio::test]

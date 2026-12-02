@@ -25,6 +25,8 @@ pub(crate) mod test_rtsp;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+
 use oxidhome_manifest::InstanceConfig;
 
 use super::hub::Hub;
@@ -78,12 +80,28 @@ impl NetworkSource {
         }
     }
 
+    /// Take over the sessions `previous` (the source this one replaces)
+    /// may have left on the server, so the first connect waits them out.
+    pub(crate) fn inherit(&mut self, previous: &Self) {
+        self.group = Arc::clone(&previous.group);
+    }
+
     /// Connect and feed `hub` until the source fails; why it failed.
     pub(crate) async fn run(&self, hub: &Hub) -> String {
         let why = match self.plan.scheme {
             Scheme::Rtsp => rtsp::run(self, hub).await,
         };
-        reason(&why)
+        // Server text lands in the reason, and a server may echo what it
+        // was sent: no secret, credential or `Basic` token of it stays.
+        let creds = self.credentials().ok().flatten();
+        let basic = creds.as_ref().map(|(user, password)| {
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+        });
+        let mut secrets = crate::redact::config_secrets(&self.env.config);
+        secrets.extend(creds.as_ref().map(|(_, password)| password.as_str()));
+        secrets.extend(basic.as_deref());
+        let why = crate::redact::scrub_secret_values(&why, &secrets);
+        reason(&crate::redact::scrub_text(&why))
     }
 
     /// The username and password the endpoint names, read now.

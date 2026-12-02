@@ -16,7 +16,7 @@ use crate::host_impl::plugin::oxidhome::plugin::capabilities::CapabilitySpec;
 use crate::host_impl::streaming_plugin::oxidhome::plugin::{host_media, media, types};
 use crate::media::pipeline::{StartError, WriteError};
 use crate::media::source::{NetworkSource, SourceEnv};
-use crate::media::validate::validate_pipeline;
+use crate::media::validate::{credential_refs, validate_pipeline};
 use crate::media::{PipeWriter, PipelineHandle, TalkbackReader};
 use crate::native_policy::pipeline::validate_pipe_write_len;
 
@@ -66,24 +66,26 @@ impl PluginState {
                 "device {device} already has a pipeline (update it)"
             )));
         }
-        let plan = validate_pipeline(&pipeline)?;
+        let plan = validate_pipeline(&pipeline);
+        if let Err(types::Error::InvalidArgument(_)) = plan {
+            return plan.map(|_| ());
+        }
+        // Credential keys must name text now (the values are read again
+        // at each connect): an `invalid-argument`, so before `unavailable`.
+        for cred in credential_refs(&pipeline) {
+            crate::media::source::credentials(&self.config, cred)
+                .map_err(types::Error::InvalidArgument)?;
+        }
+        let plan = plan?;
         let source = match &plan.network {
             None => None,
-            Some(network) => {
-                // The keys must name text now; the values are read again
-                // at each connect.
-                if let Some(cred) = &network.endpoint.credential {
-                    crate::media::source::credentials(&self.config, cred)
-                        .map_err(types::Error::InvalidArgument)?;
-                }
-                Some(NetworkSource::new(
-                    network.clone(),
-                    SourceEnv {
-                        policy: std::sync::Arc::clone(&self.network),
-                        config: std::sync::Arc::new(self.config.clone()),
-                    },
-                ))
-            }
+            Some(network) => Some(NetworkSource::new(
+                network.clone(),
+                SourceEnv {
+                    policy: std::sync::Arc::clone(&self.network),
+                    config: std::sync::Arc::new(self.config.clone()),
+                },
+            )),
         };
         self.media
             .start(device, pipeline, plan, source, self.clock.clone())
@@ -851,15 +853,29 @@ mod tests {
             (
                 "http source",
                 with(|p| {
-                    p.source = MediaSource::Http(ep());
+                    p.source = MediaSource::Http(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    });
                     p.steps = vec![PipelineStep::Demux(ContainerFormat::MultipartJpeg)];
                 }),
                 "unavailable",
             ),
             (
                 "https source",
-                with(|p| p.source = MediaSource::Https(ep())),
+                with(|p| {
+                    p.source = MediaSource::Https(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    });
+                }),
                 "unavailable",
+            ),
+            (
+                // Before `unavailable`, whatever the build serves.
+                "https credential not in the config",
+                with(|p| p.source = MediaSource::Https(ep())),
+                "invalid-argument",
             ),
             (
                 "rtp pipe",
@@ -987,8 +1003,18 @@ mod tests {
             ),
             (
                 "snapshot over http",
-                with(|p| p.snapshot = Some(SnapshotSource::Http(ep()))),
+                with(|p| {
+                    p.snapshot = Some(SnapshotSource::Http(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    }));
+                }),
                 "unavailable",
+            ),
+            (
+                "snapshot credential not in the config",
+                with(|p| p.snapshot = Some(SnapshotSource::Http(ep()))),
+                "invalid-argument",
             ),
         ];
         for (name, pipeline, expected) in cases {

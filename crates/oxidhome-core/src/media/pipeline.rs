@@ -515,11 +515,15 @@ impl MediaState {
         device: &str,
         description: wit::MediaPipeline,
         plan: Plan,
-        source: Option<NetworkSource>,
+        mut source: Option<NetworkSource>,
         clock: Clock,
     ) -> Result<(), StartError> {
-        // A restart keeps its place under the ceilings.
+        // A restart keeps its place under the ceilings, and waits out the
+        // sessions its source left.
         let permit = if let Some(mut previous) = self.running.remove(device) {
+            if let (Some(new), Some(old)) = (&mut source, &previous.pipeline.source) {
+                new.inherit(old);
+            }
             previous.permit.take()
         } else {
             if self.running.len() >= MAX_PIPELINES_PER_INSTANCE {
