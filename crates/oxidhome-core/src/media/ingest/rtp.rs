@@ -53,7 +53,7 @@ pub(super) struct Depacketizer {
     /// The stream's SSRC and the sequence number expected next.
     stream: Option<(u32, u16)>,
     /// The latest RTP timestamp and its extended value.
-    clock: Option<(u32, u64)>,
+    clock: Option<(u32, i64)>,
     /// Drop the video packets and AAC fragments of this timestamp: the
     /// unit they belong to lost some.
     skip: Option<u32>,
@@ -162,14 +162,15 @@ impl Depacketizer {
             self.lose(p.ts, out);
         }
         self.stream = Some((p.ssrc, p.seq.wrapping_add(1)));
-        let pts = match self.clock {
+        // Signed, so a step back past 0 doesn't shift what follows.
+        let ext = match self.clock {
             Some((last, ext)) if same_source => {
-                ext.saturating_add_signed(i64::from(p.ts.wrapping_sub(last).cast_signed()))
+                ext.saturating_add(i64::from(p.ts.wrapping_sub(last).cast_signed()))
             }
-            _ => u64::from(p.ts),
+            _ => i64::from(p.ts),
         };
-        self.clock = Some((p.ts, pts));
-        Some(pts)
+        self.clock = Some((p.ts, ext));
+        Some(u64::try_from(ext).unwrap_or(0))
     }
 
     /// Something was lost: drop the unit in progress and the rest of
@@ -1072,6 +1073,23 @@ pub(super) mod tests {
             Err(IngestError::Malformed(_))
         ));
         assert_eq!(out, [Piece::Gap]);
+    }
+
+    #[test]
+    fn a_step_back_past_zero_does_not_shift_the_clock() {
+        let mut d = Depacketizer::new(Codec::PcmMulaw, 8_000, Some(8_000), Some(1)).unwrap();
+        let mut out = Vec::new();
+        for (seq, ts) in [(1, 1_000), (2, u32::MAX - 1_999), (3, 4_000)] {
+            d.push(&rtp(0, seq, ts, false, &[0]), &mut out).unwrap();
+        }
+        let pts: Vec<u64> = out
+            .iter()
+            .map(|p| match p {
+                Piece::Audio { pts, .. } => *pts,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(pts, [1_000, 0, 4_000]);
     }
 
     #[allow(clippy::too_many_lines)] // One table.

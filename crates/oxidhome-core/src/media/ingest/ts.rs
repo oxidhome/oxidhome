@@ -73,7 +73,7 @@ pub(super) struct Demuxer {
     pes_len: Option<usize>,
     pes: Vec<u8>,
     /// The latest PTS and its extended value.
-    clock: Option<(u64, u64)>,
+    clock: Option<(u64, i64)>,
 }
 
 impl Demuxer {
@@ -340,19 +340,20 @@ impl Demuxer {
 
     /// The extended value of a 33-bit PTS.
     fn extend(&mut self, pts: u64) -> u64 {
+        // Signed, so a step back past 0 doesn't shift what follows.
         let ext = match self.clock {
             Some((last, ext)) => {
                 let delta = pts.wrapping_sub(last) & (PTS_WRAP - 1);
                 if delta < PTS_WRAP / 2 {
-                    ext.saturating_add(delta)
+                    ext.saturating_add(delta.cast_signed())
                 } else {
-                    ext.saturating_sub(PTS_WRAP - delta)
+                    ext.saturating_sub((PTS_WRAP - delta).cast_signed())
                 }
             }
-            None => pts,
+            None => pts.cast_signed(),
         };
         self.clock = Some((pts, ext));
-        ext
+        u64::try_from(ext).unwrap_or(0)
     }
 
     /// Hand on the PES packet in progress, if any.
@@ -899,6 +900,16 @@ pub(super) mod tests {
                 nals: lp(&[&[0x65, 1]]),
             }]
         );
+    }
+
+    #[test]
+    fn a_step_back_past_zero_does_not_shift_the_clock() {
+        let mut d = Demuxer::new(Codec::H264, None).unwrap();
+        let pts: Vec<u64> = [1_000, PTS_WRAP - 2_000, 4_000]
+            .into_iter()
+            .map(|pts| d.extend(pts))
+            .collect();
+        assert_eq!(pts, [1_000, 0, 4_000]);
     }
 
     #[test]
