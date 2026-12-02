@@ -184,7 +184,7 @@ mod tests {
             ("cam", "user"),
         ] {
             let err = credentials(&config, &cred(user, password)).unwrap_err();
-            assert!(!err.contains("hunter22"), "{err}");
+            assert!(!err.contains("hunter22"));
         }
     }
 }

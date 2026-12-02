@@ -446,8 +446,8 @@ mod tests {
         assert!(requests.contains("Authorization: Digest"), "{requests}");
         let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         for text in [&requests, &logs, &why, &format!("{ok:?}")] {
-            assert!(!text.contains(PASSWORD), "{text}");
-            assert!(!text.contains("not-the-password"), "{text}");
+            assert!(!text.contains(PASSWORD));
+            assert!(!text.contains("not-the-password"));
         }
     }
 
@@ -526,8 +526,8 @@ mod tests {
         // The server got (and echoed) them; the reason doesn't keep them.
         assert!(server.requests()[1].contains("Basic YWRtaW46cGxhaW4tUGFzc3cwcmQ="));
         assert!(why.contains("Authorization"), "{why}");
-        assert!(!why.contains("plain-Passw0rd"), "{why}");
-        assert!(!why.contains("YWRtaW46cGxhaW4tUGFzc3cwcmQ="), "{why}");
+        assert!(!why.contains("plain-Passw0rd"));
+        assert!(!why.contains("YWRtaW46cGxhaW4tUGFzc3cwcmQ="));
     }
 
     #[tokio::test]

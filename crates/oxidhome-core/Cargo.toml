@@ -276,9 +276,9 @@ wit-component = { workspace = true, features = ["dummy-module"] }
 tokio-tungstenite.workspace = true
 # Phase 8.2: certificates for the TLS verifier's unit tests.
 rcgen.workspace = true
-# Phase 9.2: the test RTSP server checks digest answers (already in the
-# graph via retina's `http-auth`).
-md-5 = "0.10.6"
+# Phase 9.2: the test RTSP server checks digest answers by computing
+# the expected one (already in the graph via retina).
+http-auth = "0.1.10"
 # `http-body-util` is now a regular dep (see above); the 15-e
 # Connect server-streaming test and the 14.1 MCP handshake test
 # both use `BodyExt::frame()` off it.

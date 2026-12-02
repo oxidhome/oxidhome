@@ -128,36 +128,23 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn md5_hex(s: &str) -> String {
-    use md5::Digest as _;
-    md5::Md5::digest(s.as_bytes())
-        .iter()
-        .fold(String::new(), |mut hex, b| {
-            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
-            hex
-        })
-}
-
-/// Whether `head` carries a digest answer to the challenge for
-/// `user` / `password` (RFC 2617 without `qop`).
+/// Whether `head` carries the digest answer a client with `user` /
+/// `password` gives to this server's challenge.
 fn authorized(head: &str, method: &str, user: &str, password: &str) -> bool {
-    let Some(auth) = header(head, "Authorization").and_then(|a| a.strip_prefix("Digest ")) else {
+    let Some(auth) = header(head, "Authorization") else {
         return false;
     };
-    let param = |name: &str| {
-        auth.split(',').find_map(|p| {
-            let (k, v) = p.trim().split_once('=')?;
-            (k == name).then(|| v.trim_matches('"').to_owned())
-        })
-    };
-    let (Some(username), Some(uri), Some(response)) =
-        (param("username"), param("uri"), param("response"))
-    else {
-        return false;
-    };
-    let ha1 = md5_hex(&format!("{user}:{REALM}:{password}"));
-    let ha2 = md5_hex(&format!("{method}:{uri}"));
-    username == user && response == md5_hex(&format!("{ha1}:{NONCE}:{ha2}"))
+    let uri = head.split_whitespace().nth(1).unwrap_or_default();
+    let challenge = format!("Digest realm=\"{REALM}\", nonce=\"{NONCE}\"");
+    let mut client = http_auth::PasswordClient::try_from(challenge.as_str()).expect("challenge");
+    let expected = client.respond(&http_auth::PasswordParams {
+        username: user,
+        password,
+        uri,
+        method,
+        body: Some(&[]),
+    });
+    expected.is_ok_and(|expected| expected == auth)
 }
 
 fn reply(cseq: &str, status: &str, headers: &str, body: &[u8]) -> Vec<u8> {

@@ -1383,8 +1383,8 @@ mod tests {
         assert!(logs.contains("media pipeline failed"), "{logs}");
         let requests = server.requests().join("\n");
         for text in [&logs, &requests, &why] {
-            assert!(!text.contains(PASSWORD), "{text}");
-            assert!(!text.contains("wrong-Passw0rd"), "{text}");
+            assert!(!text.contains(PASSWORD));
+            assert!(!text.contains("wrong-Passw0rd"));
         }
     }
 }
