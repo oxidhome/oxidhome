@@ -295,6 +295,17 @@ impl Hub {
         drop(inner);
     }
 
+    /// Forget the cached group and that anything was published, when no
+    /// consumer is attached (the source went idle).
+    pub fn reset_idle(&self) {
+        let mut inner = self.lock();
+        if inner.consumers.is_empty() {
+            inner.gop = VecDeque::new();
+            inner.gop_bytes = 0;
+            inner.started = false;
+        }
+    }
+
     /// How many consumers are attached, as it changes.
     #[must_use]
     pub fn demand(&self) -> watch::Receiver<usize> {

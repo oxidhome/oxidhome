@@ -1042,6 +1042,10 @@ mod tests {
             calls.iter().all(|c| !matches!(c, MediaCall::Setup(_))),
             "{calls:?}"
         );
+        // A removed device owes nothing.
+        let mic = device(&mut st, "cam-2", CapabilitySpec::VideoStream).await;
+        st.remove_device(mic).await.unwrap();
+        assert_eq!(st.media.calls().len(), 0);
         // Re-registered without a stream: the pipeline stops.
         device(&mut st, "cam", CapabilitySpec::Switch).await;
         assert!(st.media.get(&cam).is_none());

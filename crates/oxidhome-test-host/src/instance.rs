@@ -215,10 +215,13 @@ impl TestPluginInstance {
     ///
     /// [`TestHostError::Call`] when `on-event` traps or times out.
     pub async fn deliver_pending_events(&mut self) -> Result<usize, TestHostError> {
-        self.inner
+        let delivered = self
+            .inner
             .drain_events()
             .await
-            .map_err(|e| TestHostError::call("on-event", e))
+            .map_err(|e| TestHostError::call("on-event", e))?;
+        self.media_calls().await?;
+        Ok(delivered)
     }
 
     /// Call the plugin's `on-shutdown` export, then run the host-side

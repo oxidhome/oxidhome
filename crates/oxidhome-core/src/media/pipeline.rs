@@ -383,6 +383,13 @@ impl MediaCalls {
         lock(&self.queue).pop_front()
     }
 
+    /// Drop the calls owed for `device`.
+    fn cancel(&self, device: &str) {
+        lock(&self.queue).retain(|c| match c {
+            MediaCall::Setup(d) | MediaCall::Demand { device: d, .. } => d != device,
+        });
+    }
+
     /// How many calls are owed.
     pub(crate) fn len(&self) -> usize {
         lock(&self.queue).len()
@@ -464,8 +471,10 @@ impl MediaState {
         }
     }
 
-    /// Stop `device`'s pipeline. Whether it had one.
+    /// Stop `device`'s pipeline, and drop the calls owed for it.
+    /// Whether it had one.
     pub(crate) fn stop(&mut self, device: &str) -> bool {
+        self.calls.cancel(device);
         let Some(stopped) = self.running.remove(device) else {
             return false;
         };
@@ -578,6 +587,10 @@ impl Drop for MediaState {
 /// Tell the plugin its pipe source is wanted (`active`) or not.
 fn tell(pipeline: &Pipeline, calls: &MediaCalls, active: bool) {
     pipeline.active.store(active, Ordering::Release);
+    if !active {
+        // Nobody watches: a later viewer gets fresh frames, not these.
+        pipeline.hub.reset_idle();
+    }
     calls.push(MediaCall::Demand {
         device: pipeline.device.clone(),
         id: pipeline.id,
@@ -813,6 +826,9 @@ mod tests {
             Some(MediaCall::Demand { active: false, .. })
         ));
         assert!(matches!(p.status(), wit::PipelineStatus::Idle));
+        // Idle drops the cache: the next viewer waits for fresh frames.
+        let mut c = registry.subscribe("cam").unwrap();
+        assert!(c.try_recv().is_none());
     }
 
     #[tokio::test]

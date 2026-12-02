@@ -146,13 +146,11 @@ async fn on_demand_pipe_streams_while_watched() {
     until_status(&instance, &camera, |s| matches!(s, PipelineStatus::Idle)).await;
     instance.deliver_pending_events().await.unwrap();
     let mut sink = instance.media_sink(&camera).unwrap();
-    let before = drain(&mut sink).len();
+    // Going idle dropped the cached group: nothing stale for a viewer.
+    assert!(sink.try_recv().is_none());
+    // Released: the tick writes nothing.
     instance.tick().await.unwrap();
-    assert_eq!(
-        drain(&mut sink).len(),
-        0,
-        "no writes after release ({before} cached)"
-    );
+    assert!(sink.try_recv().is_none());
 
     // Stopping the instance stops its pipeline.
     drop(instance);

@@ -113,8 +113,13 @@ impl TrackIngest {
                 }
                 (true, Bytes::copy_from_slice(data))
             }
-            Codec::PcmS16le => {
-                let frame = 2 * usize::from(self.plan.channels.unwrap_or(1));
+            Codec::PcmS16le | Codec::PcmMulaw | Codec::PcmAlaw => {
+                let width = if self.plan.codec == Codec::PcmS16le {
+                    2
+                } else {
+                    1
+                };
+                let frame = width * usize::from(self.plan.channels.unwrap_or(1));
                 if !data.len().is_multiple_of(frame) {
                     return Err(malformed(format!(
                         "PCM data isn't a whole number of {frame}-byte sample frames"
@@ -122,7 +127,6 @@ impl TrackIngest {
                 }
                 (true, Bytes::copy_from_slice(data))
             }
-            Codec::PcmMulaw | Codec::PcmAlaw => (true, Bytes::copy_from_slice(data)),
             // Validation serves no other codec on this framing.
             _ => (keyframe, Bytes::copy_from_slice(data)),
         };
@@ -145,7 +149,9 @@ impl TrackIngest {
         let nals = split_annex_b(data)
             .ok_or_else(|| malformed("not an Annex B access unit (no start code)"))?;
         let keyframe = self.nal_units(&nals)?;
-        let mut out = BytesMut::with_capacity(data.len() + 4 * nals.len());
+        // Exactly what is kept: padding around the NAL units isn't, and
+        // the hub charges units by length.
+        let mut out = BytesMut::with_capacity(nals.iter().map(|n| 4 + n.len()).sum());
         for nal in nals {
             let len = u32::try_from(nal.len()).map_err(|_| malformed("NAL unit too long"))?;
             out.put_u32(len);
@@ -364,7 +370,12 @@ mod tests {
         t.write_frame(0, true, &annex_b(&[SPS, PPS, &[0x65, 0x88]]))
             .unwrap();
         let before = t.params().clone();
-        let other = [0x67, 0x42, 0xc0, 0x1e, 0xda];
+        // A valid 320x240 SPS, then a broken one.
+        let other = [
+            0x67, 0x42, 0xc0, 0x0b, 0xd9, 0x01, 0x41, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x01, 0x40, 0xf1, 0x42, 0xa4, 0x80,
+        ];
+        assert_eq!(h264_dimensions(&other).unwrap(), (320, 240));
         assert!(
             t.write_frame(1, true, &annex_b(&[&other, &[0x67, 0xff], &[0x65, 0x88]]))
                 .is_err()
@@ -414,6 +425,20 @@ mod tests {
             stereo.write_frame(0, false, &[0; 6]).is_err(),
             "half a frame"
         );
+        let mut stereo_mulaw = TrackIngest::new(
+            0,
+            TrackPlan {
+                channels: Some(2),
+                ..es(Codec::PcmMulaw).plan
+            },
+        );
+        assert!(stereo_mulaw.write_frame(0, false, &[0; 3]).is_err());
+        // Padding around the NAL units isn't kept.
+        let mut padded = es(Codec::H264);
+        let mut frame = vec![0; 4096];
+        frame.extend_from_slice(&[0, 0, 1, 0x41, 0x9a]);
+        let au = padded.write_frame(0, false, &frame).unwrap();
+        assert_eq!(&au.data[..], &[0, 0, 0, 2, 0x41, 0x9a]);
         let mut h265 = es(Codec::H265);
         assert!(h265.write_frame(0, true, &annex_b(&[&[0x26]])).is_err());
         let mut mulaw = es(Codec::PcmMulaw);
