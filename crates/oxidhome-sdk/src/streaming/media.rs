@@ -7,8 +7,9 @@
 //! (the host starts it) or with [`start_pipeline`]. The host checks the
 //! whole description before anything runs, and answers `unavailable`
 //! for what this build doesn't do. Today that is everything but a
-//! [`plugin_pipe`] source of `elementary-stream` tracks without steps or
-//! sinks: the plugin writes frames, consumers read them.
+//! [`plugin_pipe`] source of `elementary-stream`, `rtp` or `mpeg-ts`
+//! tracks without sinks: the plugin writes frames or packets, consumers
+//! read access units.
 //!
 //! Feed a pipe through the device's [`PipelineHandle`] ([`pipeline`]):
 //! [`PipelineHandle::pipe`] gives one [`PipeWriter`] per track, and

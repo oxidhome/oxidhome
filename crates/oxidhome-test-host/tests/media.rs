@@ -2,8 +2,9 @@
 //!
 //! `examples/pipe-relay` registers a camera, describes a two-track
 //! `plugin-pipe` pipeline from `setup-pipeline`, and writes a bundled
-//! H.264 clip and G.711 audio into it while the host says the source is
-//! wanted. These tests read the stream back as a consumer would.
+//! H.264 clip and G.711 audio (as RTP packets) into it while the host
+//! says the source is wanted. These tests read the stream back as a
+//! consumer would.
 
 #[path = "support.rs"]
 mod support;

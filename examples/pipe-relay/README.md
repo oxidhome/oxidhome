@@ -6,17 +6,19 @@ host's media pipeline itself, through a pipe
 
 On start the plugin registers one camera with `video-stream` and
 `audio-stream`. The host then calls its `setup-pipeline`, which answers
-a `plugin-pipe` source with two `elementary-stream` tracks: H.264 video
-(track 0) and G.711 µ-law audio (track 1). The pipeline is `on-demand`,
-or `always` when the `always` config is set.
+a `plugin-pipe` source with two tracks: H.264 video as
+`elementary-stream` frames (track 0) and G.711 µ-law audio as RTP
+packets (track 1). The pipeline is `on-demand`, or `always` when the
+`always` config is set.
 
 When the host says the source is wanted (`on-demand-change`: at once for
 `always`, else when the first viewer comes), the plugin takes a pipe
 writer per track and, on each 100 ms tick, writes the next video frame
-of a bundled clip (looped) and 100 ms of audio. Ten seconds after the
-last viewer left, the host says it no longer is, and the plugin drops
-the writers. The host parses every frame as it is written, refusing a
-malformed one, and hands them to viewers starting at a keyframe.
+of a bundled clip (looped) and 100 ms of audio in five 20 ms RTP
+packets. Ten seconds after the last viewer left, the host says it no
+longer is, and the plugin drops the writers. The host parses every
+write as it comes, refusing a malformed one, and hands the access units
+to viewers starting at a keyframe.
 
 No camera is needed: the clip stands in for one. The same shape fits a
 plugin relaying frames it gets from a cloud API or a proprietary
