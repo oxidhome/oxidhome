@@ -15,7 +15,8 @@ use super::state::PluginState;
 use crate::host_impl::plugin::oxidhome::plugin::capabilities::CapabilitySpec;
 use crate::host_impl::streaming_plugin::oxidhome::plugin::{host_media, media, types};
 use crate::media::pipeline::{StartError, WriteError};
-use crate::media::validate::validate_pipeline;
+use crate::media::source::{NetworkSource, SourceEnv};
+use crate::media::validate::{credential_refs, validate_pipeline};
 use crate::media::{PipeWriter, PipelineHandle, TalkbackReader};
 use crate::native_policy::pipeline::validate_pipe_write_len;
 
@@ -65,9 +66,29 @@ impl PluginState {
                 "device {device} already has a pipeline (update it)"
             )));
         }
-        let plan = validate_pipeline(&pipeline)?;
+        let plan = validate_pipeline(&pipeline);
+        if let Err(types::Error::InvalidArgument(_)) = plan {
+            return plan.map(|_| ());
+        }
+        // Credential keys must name text now (the values are read again
+        // at each connect): an `invalid-argument`, so before `unavailable`.
+        for cred in credential_refs(&pipeline) {
+            crate::media::source::credentials(&self.config, cred)
+                .map_err(types::Error::InvalidArgument)?;
+        }
+        let plan = plan?;
+        let source = match &plan.network {
+            None => None,
+            Some(network) => Some(NetworkSource::new(
+                network.clone(),
+                SourceEnv {
+                    policy: std::sync::Arc::clone(&self.network),
+                    config: std::sync::Arc::new(self.config.clone()),
+                },
+            )),
+        };
         self.media
-            .start(device, pipeline, plan, self.clock.clone())
+            .start(device, pipeline, plan, source, self.clock.clone())
             .map_err(|StartError::Full(msg)| types::Error::Unavailable(msg))
     }
 
@@ -322,6 +343,23 @@ mod tests {
         devices: &Arc<DeviceRegistry>,
         media: &Arc<MediaRegistry>,
     ) -> PluginState {
+        networked(
+            instance_id,
+            devices,
+            media,
+            oxidhome_manifest::InstanceConfig::new(),
+            &[],
+        )
+    }
+
+    /// A state with this config, granted these `network` rules.
+    fn networked(
+        instance_id: &str,
+        devices: &Arc<DeviceRegistry>,
+        media: &Arc<MediaRegistry>,
+        config: oxidhome_manifest::InstanceConfig,
+        rules: &[String],
+    ) -> PluginState {
         use oxidhome_manifest::{
             CapabilitiesSection, PluginManifest, PluginSection, RestartPolicy, RuntimeSection,
             World,
@@ -348,6 +386,7 @@ mod tests {
             },
             capabilities: CapabilitiesSection {
                 declares_devices: vec!["video-stream".into(), "switch".into()],
+                network: rules.iter().map(|r| r.parse().expect("rule")).collect(),
                 ..CapabilitiesSection::default()
             },
             config: std::collections::BTreeMap::new(),
@@ -359,7 +398,7 @@ mod tests {
             "test.media",
             Arc::new(manifest),
             crate::Actor::plugin(instance_id),
-            oxidhome_manifest::InstanceConfig::new(),
+            config,
             Arc::clone(devices),
             Arc::new(crate::state::DeviceStateStore::new()),
             Arc::new(EventBus::new()),
@@ -368,6 +407,12 @@ mod tests {
             Arc::new(crate::state::BlobStore::new(db(), None)),
             Arc::new(ServiceRegistry::new()),
             Arc::new(InstanceRegistry::new()),
+        )
+        .with_network_access(
+            Arc::new(crate::runtime::network::TlsClient::new(Arc::new(
+                crate::state::TlsPinStore::detached(),
+            ))),
+            None,
         )
         .with_media(Arc::clone(media))
     }
@@ -792,23 +837,45 @@ mod tests {
             (
                 "rtsp source",
                 with(|p| {
-                    p.source = MediaSource::Rtsp(ep());
+                    p.source = MediaSource::Rtsp(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    });
                     p.steps = vec![PipelineStep::Demux(ContainerFormat::Rtp)];
                 }),
-                "unavailable",
+                "ok",
+            ),
+            (
+                "rtsp credential not in the config",
+                with(|p| p.source = MediaSource::Rtsp(ep())),
+                "invalid-argument",
             ),
             (
                 "http source",
                 with(|p| {
-                    p.source = MediaSource::Http(ep());
+                    p.source = MediaSource::Http(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    });
                     p.steps = vec![PipelineStep::Demux(ContainerFormat::MultipartJpeg)];
                 }),
                 "unavailable",
             ),
             (
                 "https source",
-                with(|p| p.source = MediaSource::Https(ep())),
+                with(|p| {
+                    p.source = MediaSource::Https(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    });
+                }),
                 "unavailable",
+            ),
+            (
+                // Before `unavailable`, whatever the build serves.
+                "https credential not in the config",
+                with(|p| p.source = MediaSource::Https(ep())),
+                "invalid-argument",
             ),
             (
                 "rtp pipe",
@@ -936,8 +1003,18 @@ mod tests {
             ),
             (
                 "snapshot over http",
-                with(|p| p.snapshot = Some(SnapshotSource::Http(ep()))),
+                with(|p| {
+                    p.snapshot = Some(SnapshotSource::Http(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    }));
+                }),
                 "unavailable",
+            ),
+            (
+                "snapshot credential not in the config",
+                with(|p| p.snapshot = Some(SnapshotSource::Http(ep()))),
+                "invalid-argument",
             ),
         ];
         for (name, pipeline, expected) in cases {
@@ -1179,5 +1256,135 @@ mod tests {
         drop(st);
         assert_eq!(media.running(), 0);
         assert!(media.pipeline(&cam).is_none());
+    }
+
+    /// Wait (real time) until `device`'s pipeline reaches a status.
+    async fn until_status(
+        media: &MediaRegistry,
+        device: &str,
+        want: fn(&PipelineStatus) -> bool,
+    ) -> PipelineStatus {
+        for _ in 0..5_000 {
+            let status = media.pipeline(device).expect("pipeline").status;
+            if want(&status) {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!(
+            "status stayed {:?}",
+            media.pipeline(device).map(|p| p.status)
+        );
+    }
+
+    #[tokio::test]
+    async fn rtsp_pipelines_run_under_the_network_rules() {
+        use crate::media::source::test_rtsp::{Mode, Server, capture_logs};
+        use oxidhome_manifest::{ConfigValue, SecretString};
+        const PASSWORD: &str = "camera-Passw0rd";
+        let server = Server::start(Mode::Digest {
+            user: "admin",
+            password: PASSWORD,
+        })
+        .await;
+        let (logs, _guard) = capture_logs();
+
+        let mut config = oxidhome_manifest::InstanceConfig::new();
+        config.insert("user".into(), ConfigValue::String("admin".into()));
+        config.insert(
+            "password".into(),
+            ConfigValue::Secret(SecretString::new(PASSWORD)),
+        );
+        config.insert(
+            "wrong".into(),
+            ConfigValue::Secret(SecretString::new("wrong-Passw0rd")),
+        );
+        let media = Arc::new(MediaRegistry::new());
+        let port = server.addr.port();
+        let mut st = networked(
+            "inst-a",
+            &Arc::new(DeviceRegistry::new()),
+            &media,
+            config,
+            &[format!("tcp://127.0.0.1:{port}")],
+        );
+        let cam = device(&mut st, "cam", CapabilitySpec::VideoStream).await;
+        let rtsp = |password: &str, activation| MediaPipeline {
+            source: MediaSource::Rtsp(NetworkEndpoint {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                path: "/clip".into(),
+                credential: Some(CredentialRef {
+                    username_key: "user".into(),
+                    password_key: password.into(),
+                }),
+            }),
+            steps: vec![PipelineStep::Demux(ContainerFormat::Rtp)],
+            sinks: Vec::new(),
+            activation,
+            snapshot: None,
+        };
+        let handle = st
+            .start_pipeline(cam.clone(), rtsp("password", ActivationPolicy::OnDemand))
+            .await
+            .unwrap();
+        // Nobody watches: nothing connects, and the plugin isn't asked
+        // for anything.
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            st.status(again(&handle)).await,
+            PipelineStatus::Idle
+        ));
+        assert_eq!(server.requests(), Vec::<String>::new(), "nothing connected");
+        let r = st.pipe(again(&handle), 0).await.map(|_| ());
+        assert_eq!(kind(&r), "invalid-argument", "no pipe writers");
+
+        let mut consumer = media.subscribe(&cam).unwrap();
+        let unit = consumer.recv().await.unwrap();
+        assert_eq!((unit.track, unit.keyframe), (0, true));
+        until_status(&media, &cam, |s| matches!(s, PipelineStatus::Running)).await;
+        assert_eq!(consumer.params()[0].dimensions, Some((160, 120)));
+        let calls: Vec<_> = std::iter::from_fn(|| st.media.calls().pop()).collect();
+        assert!(
+            calls.iter().all(|c| !matches!(c, MediaCall::Demand { .. })),
+            "no on-demand-change for a host-opened source: {calls:?}"
+        );
+
+        // A wrong password fails the pipeline, not the instance.
+        st.update(again(&handle), rtsp("wrong", ActivationPolicy::Always))
+            .await
+            .unwrap();
+        let status = until_status(&media, &cam, |s| matches!(s, PipelineStatus::Failed(_))).await;
+        let PipelineStatus::Failed(why) = status else {
+            unreachable!()
+        };
+        assert!(why.contains("401"), "{why}");
+        // Restarting with the right one recovers it.
+        st.update(again(&handle), rtsp("password", ActivationPolicy::Always))
+            .await
+            .unwrap();
+        until_status(&media, &cam, |s| matches!(s, PipelineStatus::Running)).await;
+        // Another restart tears the playing session down before it
+        // describes again.
+        let before = server.requests().len();
+        st.update(again(&handle), rtsp("password", ActivationPolicy::Always))
+            .await
+            .unwrap();
+        until_status(&media, &cam, |s| matches!(s, PipelineStatus::Running)).await;
+        let methods: Vec<String> = server.requests()[before..]
+            .iter()
+            .map(|r| r.split_whitespace().next().unwrap().to_owned())
+            .collect();
+        let teardown = methods.iter().position(|m| m == "TEARDOWN");
+        let describe = methods.iter().position(|m| m == "DESCRIBE");
+        assert!(teardown.is_some() && teardown < describe, "{methods:?}");
+
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("media pipeline failed"), "{logs}");
+        let requests = server.requests().join("\n");
+        for text in [&logs, &requests, &why] {
+            assert!(!text.contains(PASSWORD));
+            assert!(!text.contains("wrong-Passw0rd"));
+        }
     }
 }

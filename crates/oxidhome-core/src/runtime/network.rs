@@ -44,9 +44,12 @@ mod tls;
 pub use discovery::DiscoverySocket;
 pub(crate) use dns::DnsOverrides;
 pub(crate) use http::{FIELD_SIZE_LIMIT, HttpHooks};
-pub(crate) use policy::{NetworkPolicy, covers as rule_covers};
+pub(crate) use policy::{Denial, NetworkPolicy, Use, covers as rule_covers};
 pub(crate) use sockets::address_check;
 pub(crate) use tls::TlsClient;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use oxidhome_manifest::World;
 use wasmtime::component::Linker;
@@ -79,6 +82,88 @@ pub(crate) fn hidden_local_networks(
     granted: &[oxidhome_manifest::NetworkRule],
 ) -> Vec<ipnet::IpNet> {
     policy::hidden_local_networks(requested, granted, &discovery::interface_networks())
+}
+
+/// Why [`checked_addresses`] gave no address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The policy refused the name or every address it resolved to
+    /// (already audited).
+    Denied(Denial),
+    /// The name didn't resolve. `access-denied` means it resolved only
+    /// to addresses the rules refuse (already audited).
+    Lookup(wasmtime_wasi::p2::bindings::sockets::network::ErrorCode),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
+        match self {
+            Self::Denied(denial) => denial.fmt(f),
+            Self::Lookup(ErrorCode::AccessDenied) => {
+                f.write_str("the name resolved only to addresses no network rule allows")
+            }
+            Self::Lookup(ErrorCode::TemporaryResolverFailure) => {
+                f.write_str("the name lookup timed out or the host is at its lookup limit")
+            }
+            Self::Lookup(_) => f.write_str("the name doesn't resolve"),
+        }
+    }
+}
+
+/// The addresses `host:port` may be reached at for `using`, in resolver
+/// order: the host resolves a name itself (it must match a name rule)
+/// and checks every address with `policy`, so the caller connects to
+/// exactly what was checked, with no second lookup. A refusal is audited
+/// as `op` on `target`.
+///
+/// # Errors
+///
+/// [`Refused`] when no address may be reached.
+pub(crate) async fn checked_addresses(
+    policy: &Arc<NetworkPolicy>,
+    using: Use,
+    op: &'static str,
+    target: &str,
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, Refused> {
+    let (candidates, name_rules) = if let Ok(ip) = host.parse::<IpAddr>() {
+        (vec![ip], None)
+    } else {
+        let rules = policy.name_rules(host, &[using]).map_err(|denial| {
+            policy.audit_denial(op, target, &denial);
+            Refused::Denied(denial)
+        })?;
+        let permits = sockets::lookup_permits(policy).map_err(Refused::Lookup)?;
+        let addrs = sockets::resolve(
+            policy,
+            permits,
+            host,
+            &rules,
+            op,
+            target,
+            Some((using, port)),
+        )
+        .await
+        .map_err(Refused::Lookup)?;
+        (addrs, Some(rules))
+    };
+    let mut denial = None;
+    let mut allowed = Vec::new();
+    for ip in candidates {
+        let addr = SocketAddr::new(ip, port);
+        match policy.check_addr(using, addr, name_rules.as_deref()) {
+            Ok(()) => allowed.push(addr),
+            Err(d) => denial = denial.or(Some(d)),
+        }
+    }
+    if allowed.is_empty() {
+        let denial = denial.unwrap_or_else(|| Denial::ResolvedRefused(host.to_owned()));
+        policy.audit_denial(op, target, &denial);
+        return Err(Refused::Denied(denial));
+    }
+    Ok(allowed)
 }
 
 /// Whether `world` gets WASI sockets and HTTP.

@@ -253,6 +253,13 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # Phase 9 (media): H.264 sequence parameter set parsing, for the frame
 # size of a pipe track. Pure Rust, MIT/Apache-2.0.
 h264-reader = "0.9.0"
+# Phase 9.2: RTSP client for `media-source::rtsp`. Pure Rust, MIT OR
+# Apache-2.0. The host takes its raw RTP packets and depacketizes them
+# itself (`media::ingest`); retina's parsers only read the parameter
+# sets the SDP carries (H.265 too, its default feature). `url` (already
+# in the graph) builds the IP-literal request URL retina connects to.
+retina = "0.4.22"
+url = "2.5.9"
 
 # Q9 (Phase 9): a parser panic in a media pipeline must unwind so the
 # host can contain it to that pipeline (`catch_unwind`), so `panic` stays

@@ -10,7 +10,9 @@
 //!   and its [`Consumer`]s.
 //! - [`validate`]: every check of the WIT `media` interface, wiring the
 //!   [`crate::native_policy`] helpers.
-//! - `ingest`: parsing what a plugin writes into a pipe.
+//! - `ingest`: parsing what a plugin writes into a pipe, and the RTP
+//!   packets of an RTSP source.
+//! - `source`: network sources the host opens itself (RTSP).
 //! - [`pipeline`]: running pipelines, the per-pipeline task, the
 //!   ceilings, and the engine-wide [`MediaRegistry`].
 //!
@@ -21,6 +23,7 @@
 pub mod hub;
 pub(crate) mod ingest;
 pub mod pipeline;
+pub(crate) mod source;
 pub mod validate;
 
 pub use hub::{AccessUnit, Codec, CodecParams, Consumer, Hub, SubscribeError};

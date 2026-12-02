@@ -139,6 +139,15 @@ impl TrackIngest {
         std::mem::take(&mut self.params_changed).then(|| self.params.clone())
     }
 
+    /// Parameter sets the stream was described with out of band (an RTSP
+    /// server's SDP), as NAL units without start code or length. In-band
+    /// ones replace them later. Ones that don't parse are ignored.
+    pub fn seed_parameter_sets(&mut self, nals: &[&[u8]]) {
+        if nals.iter().all(|nal| !nal.is_empty()) {
+            let _ = self.nal_units(nals);
+        }
+    }
+
     /// `pipe-writer.write`: a chunk of an `rtp` or `mpeg-ts` track.
     ///
     /// # Errors

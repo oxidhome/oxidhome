@@ -22,7 +22,7 @@
 //! and following it is a new request that runs these steps again.
 
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -424,8 +424,8 @@ fn dns_error(code: SocketErrorCode) -> Error {
     }
 }
 
-/// The addresses `host:port` may be reached at, in resolver order.
-/// Every one has passed the policy; connecting tries them in turn.
+/// The addresses `host:port` may be reached at for an HTTP request
+/// ([`super::checked_addresses`]).
 async fn checked_addresses(
     policy: &Arc<NetworkPolicy>,
     using: Use,
@@ -433,42 +433,12 @@ async fn checked_addresses(
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, Error> {
-    let (candidates, name_rules) = if let Ok(ip) = host.parse::<IpAddr>() {
-        (vec![ip], None)
-    } else {
-        let rules = policy.name_rules(host, &[using]).map_err(|denial| {
-            policy.audit_denial("http", target, &denial);
-            Error::HttpRequestDenied
-        })?;
-        let permits = super::sockets::lookup_permits(policy).map_err(dns_error)?;
-        let addrs = super::sockets::resolve(
-            policy,
-            permits,
-            host,
-            &rules,
-            "http",
-            target,
-            Some((using, port)),
-        )
+    super::checked_addresses(policy, using, "http", target, host, port)
         .await
-        .map_err(dns_error)?;
-        (addrs, Some(rules))
-    };
-    let mut denial = None;
-    let mut allowed = Vec::new();
-    for ip in candidates {
-        let addr = SocketAddr::new(ip, port);
-        match policy.check_addr(using, addr, name_rules.as_deref()) {
-            Ok(()) => allowed.push(addr),
-            Err(d) => denial = denial.or(Some(d)),
-        }
-    }
-    if allowed.is_empty() {
-        let denial = denial.unwrap_or_else(|| Denial::ResolvedRefused(host.to_owned()));
-        policy.audit_denial("http", target, &denial);
-        return Err(Error::HttpRequestDenied);
-    }
-    Ok(allowed)
+        .map_err(|e| match e {
+            super::Refused::Denied(_) => Error::HttpRequestDenied,
+            super::Refused::Lookup(code) => dns_error(code),
+        })
 }
 
 /// TLS handshake for `host` on `stream`, by `deadline`; refuses (and

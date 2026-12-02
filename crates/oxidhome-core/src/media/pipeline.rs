@@ -1,11 +1,14 @@
 //! Running pipelines: one per device, owned by the plugin instance that
 //! started it, so they stop with it.
 //!
-//! Each pipeline has a [`Hub`] and the parsers of its pipe tracks. The
-//! plugin is told when a pipe source is needed (`on-demand-change`): an
-//! `always` one at its start, an `on-demand` one by a tokio task that
-//! follows its consumers (the demand counter). The task and every parse
-//! run behind `catch_unwind`: a panic fails that
+//! Each pipeline has a [`Hub`] and either the parsers of its pipe tracks
+//! or a network source (`super::source`). The plugin is told when a
+//! pipe source is needed (`on-demand-change`): an `always` one at its
+//! start, an `on-demand` one by a tokio task that follows its consumers
+//! (the demand counter). A network source runs in that task while it is
+//! needed: always, or while an `on-demand` pipeline has consumers (and
+//! [`DEMAND_LINGER`] after); it fails the pipeline when it stops. The
+//! task and every parse run behind `catch_unwind`: a panic fails that
 //! pipeline only, never the daemon (it relies on the release profile's
 //! `panic = "unwind"`).
 //!
@@ -29,6 +32,7 @@ use crate::rate_bucket::Bucket;
 
 use super::hub::{AccessUnit, Consumer, Hub, SubscribeError};
 use super::ingest::{IngestError, TrackIngest};
+use super::source::NetworkSource;
 use super::validate::Plan;
 
 /// Most pipelines one instance runs at once.
@@ -37,8 +41,8 @@ pub const MAX_PIPELINES_PER_INSTANCE: usize = 16;
 pub const MAX_PIPELINES_PER_HOST: usize = 64;
 /// Bytes per second one pipe may take, averaged; also its burst.
 pub const PIPE_RATE_BYTES_PER_SEC: usize = 8 << 20;
-/// How long an `on-demand` pipe source stays active after its last
-/// consumer left.
+/// How long an `on-demand` source stays active after its last consumer
+/// left.
 pub const DEMAND_LINGER: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -185,8 +189,11 @@ pub struct Pipeline {
     end: Mutex<Option<End>>,
     /// Set once the pipeline ended: stops its task.
     done: watch::Sender<bool>,
-    /// The pipe source is wanted (`on-demand-change(true)` sent last).
+    /// The source is wanted (for a pipe source, `on-demand-change(true)`
+    /// sent last).
     active: AtomicBool,
+    /// The source the host opens, run by the pipeline's task.
+    source: Option<NetworkSource>,
     clock: Clock,
 }
 
@@ -235,6 +242,9 @@ impl Pipeline {
     ///
     /// A message when the track doesn't exist or has a writer.
     pub(crate) fn claim(&self, track: u8) -> Result<(), String> {
+        if self.source.is_some() {
+            return Err("the host opens this pipeline's source; it takes no pipe writers".into());
+        }
         let slot = self
             .tracks
             .get(usize::from(track))
@@ -495,7 +505,7 @@ impl MediaState {
     }
 
     /// Start `device`'s pipeline under `plan`, replacing (restarting)
-    /// the one it has.
+    /// the one it has. `source` is the network source `plan` names.
     ///
     /// # Errors
     ///
@@ -505,10 +515,21 @@ impl MediaState {
         device: &str,
         description: wit::MediaPipeline,
         plan: Plan,
+        mut source: Option<NetworkSource>,
         clock: Clock,
     ) -> Result<(), StartError> {
-        // A restart keeps its place under the ceilings.
+        // A restart keeps its place under the ceilings, and waits out the
+        // sessions its source left: once the old task is gone, they are
+        // all in the group.
+        let mut previous_task = None;
         let permit = if let Some(mut previous) = self.running.remove(device) {
+            if let (Some(new), Some(old)) = (&mut source, &previous.pipeline.source) {
+                new.inherit(old);
+                previous_task = previous.task.take();
+                if let Some(task) = &previous_task {
+                    task.abort();
+                }
+            }
             previous.permit.take()
         } else {
             if self.running.len() >= MAX_PIPELINES_PER_INSTANCE {
@@ -558,15 +579,17 @@ impl MediaState {
             end: Mutex::new(None),
             done: watch::Sender::new(false),
             active: AtomicBool::new(false),
+            source,
             clock: clock.clone(),
         });
         // An `always` source is wanted from the start; an `on-demand`
-        // one follows its consumers.
-        let task = if pipeline.plan.on_demand {
+        // one follows its consumers. A network source runs in the task.
+        let task = if pipeline.plan.on_demand || pipeline.source.is_some() {
             Some(spawn_task(
                 Arc::clone(&pipeline),
                 Arc::clone(&self.calls),
                 clock,
+                previous_task,
             ))
         } else {
             tell(&pipeline, &self.calls, true);
@@ -594,28 +617,41 @@ impl Drop for MediaState {
     }
 }
 
-/// Tell the plugin its pipe source is wanted (`active`) or not.
+/// Mark the source wanted (`active`) or not, and tell the plugin when it
+/// is a pipe source.
 fn tell(pipeline: &Pipeline, calls: &MediaCalls, active: bool) {
     pipeline.active.store(active, Ordering::Release);
     if active {
         pipeline.hub.set_active();
     }
-    calls.push(MediaCall::Demand {
-        device: pipeline.device.clone(),
-        id: pipeline.id,
-        active,
-    });
+    if pipeline.source.is_none() {
+        calls.push(MediaCall::Demand {
+            device: pipeline.device.clone(),
+            id: pipeline.id,
+            active,
+        });
+    }
 }
 
-/// The task of an `on-demand` pipeline, under `catch_unwind`.
+/// The task of an `on-demand` pipeline or one with a network source,
+/// under `catch_unwind`.
+/// `previous` is the (aborted) task of the pipeline this one replaces:
+/// it runs once that one is gone.
 fn spawn_task(
     pipeline: Arc<Pipeline>,
     calls: Arc<MediaCalls>,
     clock: Clock,
+    previous: Option<tokio::task::JoinHandle<()>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut done = pipeline.done.subscribe();
-        let run = AssertUnwindSafe(follow_demand(&pipeline, &calls, &clock)).catch_unwind();
+        let run = AssertUnwindSafe(async {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            drive(&pipeline, &calls, &clock).await;
+        })
+        .catch_unwind();
         tokio::select! {
             r = run => if r.is_err() {
                 pipeline.fail("the pipeline task panicked");
@@ -626,35 +662,70 @@ fn spawn_task(
     })
 }
 
-/// Tell the plugin its `on-demand` pipe source is needed when consumers
-/// come, and no longer [`DEMAND_LINGER`] after the last one left.
-async fn follow_demand(pipeline: &Pipeline, calls: &MediaCalls, clock: &Clock) {
+/// Run the source while it is wanted: an `always` one until it fails;
+/// an `on-demand` one from the first consumer until [`DEMAND_LINGER`]
+/// after the last one left, again for the next. A pipe source runs in
+/// the plugin, which is told.
+async fn drive(pipeline: &Pipeline, calls: &MediaCalls, clock: &Clock) {
+    if !pipeline.plan.on_demand {
+        let why = run_source(pipeline).await;
+        pipeline.fail(why);
+        return;
+    }
     let mut demand = pipeline.hub.demand();
     loop {
         if demand.wait_for(|n| *n > 0).await.is_err() {
             return;
         }
         tell(pipeline, calls, true);
-        loop {
-            if demand.wait_for(|n| *n == 0).await.is_err() {
+        tokio::select! {
+            idle = linger(pipeline, calls, &mut demand, clock) => if !idle {
+                return;
+            },
+            why = run_source(pipeline) => {
+                pipeline.fail(why);
                 return;
             }
-            let linger = clock.sleep_until(clock.instant() + DEMAND_LINGER);
-            tokio::pin!(linger);
-            tokio::select! {
-                () = &mut linger => {
-                    // A viewer may have come as it fired: then it stays.
-                    // Idle drops the cache, so a later viewer gets fresh
-                    // frames. Told before the fired sleep is dropped, so
-                    // a virtual clock settles only after it.
-                    if pipeline.hub.try_reset_idle() {
-                        tell(pipeline, calls, false);
-                        break;
-                    }
-                }
-                back = demand.wait_for(|n| *n > 0) => if back.is_err() { return },
-            }
         }
+    }
+}
+
+/// Wait until the pipeline went idle, [`DEMAND_LINGER`] after its last
+/// consumer left, and say so. `false` when the hub closed first.
+async fn linger(
+    pipeline: &Pipeline,
+    calls: &MediaCalls,
+    demand: &mut watch::Receiver<usize>,
+    clock: &Clock,
+) -> bool {
+    loop {
+        if demand.wait_for(|n| *n == 0).await.is_err() {
+            return false;
+        }
+        let linger = clock.sleep_until(clock.instant() + DEMAND_LINGER);
+        tokio::pin!(linger);
+        tokio::select! {
+            () = &mut linger => {
+                // A viewer may have come as it fired: then it stays.
+                // Idle drops the cache, so a later viewer gets fresh
+                // frames. Told before the fired sleep is dropped, so
+                // a virtual clock settles only after it.
+                if pipeline.hub.try_reset_idle() {
+                    tell(pipeline, calls, false);
+                    return true;
+                }
+            }
+            back = demand.wait_for(|n| *n > 0) => if back.is_err() { return false },
+        }
+    }
+}
+
+/// Run the network source until it fails; why. A pipe source never ends
+/// here.
+async fn run_source(pipeline: &Pipeline) -> String {
+    match &pipeline.source {
+        Some(source) => source.run(&pipeline.hub).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -705,7 +776,7 @@ mod tests {
     ) -> Result<(), StartError> {
         let d = description(activation);
         let plan = validate_pipeline(&d).unwrap();
-        state.start(device, d, plan, clock)
+        state.start(device, d, plan, None, clock)
     }
 
     /// Let spawned tasks run.

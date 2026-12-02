@@ -1930,6 +1930,16 @@ fn lookup_leaf<'a>(
     Some(current)
 }
 
+/// The text of the config field at the dot-joined `key`: a string, or a
+/// secret's plaintext. `None` for any other value or a missing field.
+pub(crate) fn config_text<'a>(cfg: &'a InstanceConfig, key: &str) -> Option<&'a str> {
+    match lookup_leaf(cfg, key.split('.'))? {
+        ConfigValue::String(s) => Some(s),
+        ConfigValue::Secret(s) => Some(s.expose()),
+        _ => None,
+    }
+}
+
 /// Recursively flatten the resolved config into `(dot-joined-key,
 /// WitValue)` pairs, skipping anything that doesn't have a WIT
 /// representation (today: nested-themselves; `ConfigValue` itself
