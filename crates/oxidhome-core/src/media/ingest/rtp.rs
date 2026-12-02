@@ -415,6 +415,9 @@ impl Depacketizer {
         {
             return self.aac_fragment(p, pts, size, frames, out);
         }
+        if self.fragment.is_some() && self.pending_ts.is_some_and(|(ts, _)| ts == p.ts) {
+            return Err(malformed("AAC fragments of one frame differ in size"));
+        }
         // A whole frame ends a fragmented one that never finished.
         self.skip = None;
         self.fragment = None;
@@ -1178,6 +1181,26 @@ pub(super) mod tests {
                 rtp(97, 1, 0, true, &[0, 16, 0, 5 << 3, 1]),
             ),
         ];
+        // Fragments of one AAC frame that disagree on its size, or run
+        // past it.
+        for second in [
+            &[0, 16, 0, 6 << 3, 2][..],
+            &[0, 16, 0, 5 << 3, 2, 3, 4, 5, 6][..],
+            &[0, 16, 0, 1 << 3, 2][..],
+        ] {
+            let mut d = Depacketizer::new(Codec::Aac, 8_000, Some(8_000), Some(1)).unwrap();
+            let mut out = Vec::new();
+            d.push(&rtp(97, 1, 0, false, &[0, 16, 0, 5 << 3, 1]), &mut out)
+                .unwrap();
+            assert!(
+                matches!(
+                    d.push(&rtp(97, 2, 0, true, second), &mut out),
+                    Err(IngestError::Malformed(_))
+                ),
+                "{second:?}"
+            );
+            assert_eq!(out, [Piece::Gap]);
+        }
         for (what, codec, packet) in bad {
             let mut d = Depacketizer::new(*codec, 8_000, Some(8_000), Some(1)).unwrap();
             assert!(

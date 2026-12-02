@@ -183,9 +183,7 @@ impl Demuxer {
             if discontinuity {
                 // What follows doesn't continue the open PES packet.
                 self.lose(out);
-            } else if let Some(last) = self.cc
-                && !discontinuity
-            {
+            } else if let Some(last) = self.cc {
                 if cc == last {
                     // A duplicate packet.
                     return Ok(());
@@ -267,9 +265,11 @@ impl Demuxer {
             let previous = self.close(out);
             let started = match pes_header(payload) {
                 Ok((pts, len, data)) => {
-                    self.pes_pts = Some(self.extend(pts));
                     self.pes_len = len;
-                    self.append(data)
+                    // The clock moves only for a PES packet that starts.
+                    self.append(data).map(|()| {
+                        self.pes_pts = Some(self.extend(pts));
+                    })
                 }
                 Err(e) => Err(e),
             };
@@ -451,6 +451,9 @@ fn section(payload: &[u8], table: u8) -> Result<Option<&[u8]>, IngestError> {
     };
     if id != table {
         return Err(malformed(format!("expected PSI table {table}, got {id}")));
+    }
+    if l1 & 0xc0 != 0x80 {
+        return Err(malformed("PSI section without the long syntax"));
     }
     let len = usize::from(u16::from_be_bytes([l1 & 0x0f, l2]));
     // Table id extension, version, section numbers, CRC.
@@ -825,6 +828,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pts_with_dts_and_transport_errors() {
+        let mut d = Demuxer::new(Codec::H264, None).unwrap();
+        let mut out = Vec::new();
+        // PTS and DTS: a 10-byte optional header.
+        let mut bytes = vec![0, 0, 1, 0xe0, 0, 18, 0x80, 0xc0, 10];
+        bytes.extend_from_slice(&pes_bytes(4_500, &[], false)[9..14]);
+        bytes.extend_from_slice(&[0x11, 0, 1, 0, 1]);
+        bytes.extend_from_slice(&[0, 0, 1, 0x65, 1]);
+        let mut data = tables();
+        data.extend(packet(VIDEO_PID, true, 0, &bytes));
+        // A damaged packet of the stream is a gap.
+        let mut damaged = pes(VIDEO_PID, &mut 1, 9_000, &[0, 0, 1, 0x41, 1], true);
+        damaged[1] |= 0x80;
+        data.extend(damaged);
+        d.push(&data, &mut out).unwrap();
+        assert_eq!(
+            out,
+            [
+                Piece::Video {
+                    pts: 4_500,
+                    nals: lp(&[&[0x65, 1]]),
+                },
+                Piece::Gap,
+            ]
+        );
+    }
+
+    #[test]
     fn the_pts_extends_past_the_wrap() {
         let mut d = Demuxer::new(Codec::H264, None).unwrap();
         assert_eq!(d.extend(PTS_WRAP - 10), PTS_WRAP - 10);
@@ -832,6 +863,7 @@ pub(super) mod tests {
         assert_eq!(d.extend(PTS_WRAP - 1), PTS_WRAP - 1);
     }
 
+    #[allow(clippy::too_many_lines)] // One table.
     #[test]
     fn malformed_writes_are_refused() {
         let good = tables();
@@ -844,8 +876,29 @@ pub(super) mod tests {
         reserved_afc[3] &= 0xcf;
         let mut long_af = packet(VIDEO_PID, false, 0, &[1, 2]);
         long_af[4] = 200;
+        let mut pts_dts = pes_bytes(0, &[0, 0, 1, 0x65], true);
+        pts_dts[7] = 0xc0;
+        let mut longer = pes_bytes(0, &[0, 0, 1, 0x65, 1], true);
+        longer[5] -= 1;
+        let mut scrambled = pes(VIDEO_PID, &mut 0, 0, &[0, 0, 1, 0x65], true);
+        scrambled[3] |= 0x80;
+        // The PAT section is the packet's last 16 bytes; recompute its CRC.
+        let mut short_syntax = psi(PAT_PID, PAT_TABLE, &[0, 1, 0xf0, 0]);
+        short_syntax[PACKET_LEN - 15] &= 0x7f;
+        let crc = crc32_mpeg2(&short_syntax[PACKET_LEN - 16..PACKET_LEN - 4]);
+        short_syntax[PACKET_LEN - 4..].copy_from_slice(&crc.to_be_bytes());
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("empty", Vec::new()),
+            (
+                "pts and dts in 5 bytes",
+                [good.clone(), packet(VIDEO_PID, true, 0, &pts_dts)].concat(),
+            ),
+            (
+                "pes longer than declared",
+                [good.clone(), packet(VIDEO_PID, true, 0, &longer)].concat(),
+            ),
+            ("scrambled", [good.clone(), scrambled].concat()),
+            ("short psi syntax", short_syntax),
             ("partial packet", good[..100].to_vec()),
             ("bad crc", bad_crc),
             ("bad sync", bad_sync),
