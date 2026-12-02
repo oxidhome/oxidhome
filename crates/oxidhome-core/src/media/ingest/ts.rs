@@ -151,7 +151,8 @@ impl Demuxer {
         if control & 0x2 != 0 {
             let len = usize::from(p[4]);
             at = 5 + len;
-            if at > PACKET_LEN {
+            // With a payload, at least one byte of it.
+            if at > PACKET_LEN || (control & 0x1 != 0 && at == PACKET_LEN) {
                 return Err(self.unreadable(out, "adaptation field past the packet"));
             }
             discontinuity = len > 0 && p[5] & 0x80 != 0;
@@ -179,7 +180,7 @@ impl Demuxer {
                 return Err(self.unreadable(out, "scrambled elementary stream"));
             }
             let cc = p[3] & 0x0f;
-            if discontinuity && !start {
+            if discontinuity {
                 // What follows doesn't continue the open PES packet.
                 self.lose(out);
             } else if let Some(last) = self.cc
@@ -374,7 +375,8 @@ fn adts(mut data: &[u8], pts: u64, step: u64, out: &mut Vec<Piece>) -> Result<()
         let [s0, s1, _, s3, s4, s5, s6, ..] = *data else {
             return Err(malformed("ADTS header cut short"));
         };
-        if s0 != 0xff || s1 & 0xf0 != 0xf0 {
+        // Sync word, and layer 0.
+        if s0 != 0xff || s1 & 0xf6 != 0xf0 {
             return Err(malformed("not an ADTS frame"));
         }
         if s6 & 0x3 != 0 {
@@ -774,6 +776,19 @@ pub(super) mod tests {
         assert_eq!(out, [Piece::Gap]);
     }
 
+    #[test]
+    fn a_discontinuity_on_a_pes_start_loses_the_open_one() {
+        let mut d = Demuxer::new(Codec::H264, None).unwrap();
+        let mut out = Vec::new();
+        let mut data = tables();
+        data.extend(pes(VIDEO_PID, &mut 0, 0, &[0, 0, 1, 0x65, 1], false));
+        let mut p = pes(VIDEO_PID, &mut 9, 3_000, &[0, 0, 1, 0x41, 2], false);
+        p[5] = 0x80;
+        data.extend(p);
+        d.push(&data, &mut out).unwrap();
+        assert_eq!(out, [Piece::Gap]);
+    }
+
     /// ADTS with a CRC (9-byte header); one bad frame loses them all.
     #[test]
     fn adts_with_crc_and_all_or_nothing() {
@@ -836,6 +851,11 @@ pub(super) mod tests {
             ("bad sync", bad_sync),
             ("reserved afc", reserved_afc),
             ("af past the packet", [good.clone(), long_af].concat()),
+            ("af leaving no payload", {
+                let mut p = vec![SYNC, 0x01, 0x00, 0x30, 183, 0];
+                p.resize(PACKET_LEN, 0xff);
+                [good.clone(), p].concat()
+            }),
             ("pat table id", psi(PAT_PID, PMT_TABLE, &[0, 1, 0xf0, 0])),
             (
                 "pat no program",
@@ -897,10 +917,13 @@ pub(super) mod tests {
         }
         let mut two_blocks = adts_frame(&[1]);
         two_blocks[6] |= 1;
+        let mut layer_1 = adts_frame(&[1]);
+        layer_1[1] |= 0x06;
         for frames in [
             Vec::new(),
             vec![0xff, 0xf1, 0x50],
             two_blocks,
+            layer_1,
             vec![0; 9],
             {
                 let mut f = adts_frame(&[1]);

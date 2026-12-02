@@ -322,6 +322,9 @@ impl Depacketizer {
     /// Refuse a NAL unit type that only exists in RTP payloads (or is
     /// reserved for them) where a media NAL unit belongs.
     fn media_nal(&self, header: u8) -> Result<(), IngestError> {
+        if header & 0x80 != 0 {
+            return Err(malformed("NAL unit header with the forbidden bit set"));
+        }
         let h265 = matches!(self.payload, Payload::H265);
         match (h265, nal_type(header, h265)) {
             (false, 1..=23) | (true, 0..=47) => Ok(()),
@@ -1115,6 +1118,11 @@ pub(super) mod tests {
                 "forbidden bit on a stap-a",
                 Codec::H264,
                 rtp(96, 1, 0, true, &[0x80 | 0x18, 0, 1, 0x41]),
+            ),
+            (
+                "forbidden bit inside a stap-a",
+                Codec::H264,
+                rtp(96, 1, 0, false, &[0x18, 0, 1, 0xc1]),
             ),
             (
                 "one-byte nal in an ap",
