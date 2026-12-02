@@ -129,10 +129,11 @@ pub struct PipelineHandle {
 }
 
 /// The host side of a WIT `pipe-writer`: one track of one pipeline (a
-/// restarted pipeline is a new one, so the writer then fails).
+/// restarted pipeline is a new one, so the writer then fails). It doesn't
+/// keep a stopped pipeline alive.
 #[derive(Debug)]
 pub struct PipeWriter {
-    pub(crate) pipeline: Arc<Pipeline>,
+    pub(crate) pipeline: Weak<Pipeline>,
     pub(crate) track: u8,
     /// Not closed yet: it holds the track.
     pub(crate) open: bool,
@@ -140,8 +141,10 @@ pub struct PipeWriter {
 
 impl Drop for PipeWriter {
     fn drop(&mut self) {
-        if self.open {
-            self.pipeline.release(self.track);
+        if self.open
+            && let Some(pipeline) = self.pipeline.upgrade()
+        {
+            pipeline.release(self.track);
         }
     }
 }

@@ -104,6 +104,9 @@ impl Check {
             return;
         }
         self.source(&p.source);
+        if self.invalid.is_some() {
+            return;
+        }
         for step in &p.steps {
             self.step(step, &p.source);
         }

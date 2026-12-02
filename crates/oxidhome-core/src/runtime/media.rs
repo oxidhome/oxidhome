@@ -169,7 +169,7 @@ impl media::HostPipelineHandle for PluginState {
             .map_err(types::Error::InvalidArgument)?;
         self.table
             .push(PipeWriter {
-                pipeline,
+                pipeline: std::sync::Arc::downgrade(&pipeline),
                 track,
                 open: true,
             })
@@ -221,7 +221,10 @@ fn feed(
     if !w.open {
         return Err(types::Error::InvalidArgument("the writer is closed".into()));
     }
-    w.pipeline.feed(w.track, frame, data).map_err(|e| match e {
+    let Some(pipeline) = w.pipeline.upgrade() else {
+        return Err(types::Error::Unavailable("the pipeline stopped".into()));
+    };
+    pipeline.feed(w.track, frame, data).map_err(|e| match e {
         WriteError::Refused(e) => types::Error::InvalidArgument(e.to_string()),
         WriteError::Ended(msg) => types::Error::Unavailable(msg),
     })
@@ -253,8 +256,9 @@ impl media::HostPipeWriter for PluginState {
     async fn close(&mut self, writer: Resource<PipeWriter>) {
         if let Ok(w) = self.table.get_mut(&writer)
             && std::mem::take(&mut w.open)
+            && let Some(pipeline) = w.pipeline.upgrade()
         {
-            w.pipeline.release(w.track);
+            pipeline.release(w.track);
         }
     }
 
@@ -1006,13 +1010,16 @@ mod tests {
             st.status(again(&handle)).await,
             PipelineStatus::Running
         ));
-        // A valid one restarts it: old writers fail, old consumers end.
+        // A valid one restarts it: old writers fail, old consumers end,
+        // and open writers don't keep the old pipeline alive.
+        let old = std::sync::Arc::downgrade(st.media.get(&cam).unwrap());
         st.update(again(&handle), pipe(vec![pcmu_es()]))
             .await
             .unwrap();
         let r = st.write_frame(again(&video), frame(4, &idr)).await;
         assert_eq!(kind(&r), "unavailable");
         assert_eq!(consumer.recv().await, None, "the old hub closed");
+        assert_eq!(old.strong_count(), 0);
         // A second handle reaches the same pipeline; stop ends it.
         let other = st.pipeline(cam.clone()).await.unwrap();
         st.stop(other).await;

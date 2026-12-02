@@ -329,7 +329,8 @@ impl Hub {
     pub fn close(&self) {
         let mut inner = self.lock();
         inner.closed = true;
-        inner.gop.clear();
+        inner.gop = VecDeque::new();
+        inner.gop_bytes = 0;
         for slot in &inner.consumers {
             slot.lock().closed = true;
             slot.ready.notify_one();
