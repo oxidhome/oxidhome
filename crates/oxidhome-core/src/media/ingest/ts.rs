@@ -107,7 +107,7 @@ impl Demuxer {
             )));
         }
         let mut first = None;
-        for packet in data.chunks_exact(PACKET_LEN) {
+        for packet in data.as_chunks::<PACKET_LEN>().0 {
             if let Err(e) = self.packet(packet, out) {
                 self.lose(out);
                 first.get_or_insert(e);
@@ -194,7 +194,9 @@ impl Demuxer {
             return Err(malformed("PAT entries are 4 bytes"));
         }
         let pmt = table
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .find(|e| e[0] != 0 || e[1] != 0)
             .map(|e| u16::from_be_bytes([e[2] & 0x1f, e[3]]))
             .ok_or_else(|| malformed("the PAT lists no program"))?;
@@ -770,7 +772,7 @@ pub(super) mod tests {
             }
         }
         assert!(refused);
-        assert!(d.pes.is_empty());
+        assert_eq!(d.pes, [] as [u8; 0]);
         assert_eq!(out, [Piece::Gap]);
     }
 
@@ -796,8 +798,8 @@ pub(super) mod tests {
             for _ in 0..5_000 {
                 let mut data = stream.clone();
                 for _ in 0..(next() % 8) {
-                    let at = (next() % data.len() as u64) as usize;
-                    data[at] = next() as u8;
+                    let at = usize::try_from(next() % data.len() as u64).unwrap();
+                    data[at] = next().to_le_bytes()[0];
                 }
                 if let Err(e) = d.push(&data, &mut out) {
                     assert!(matches!(e, IngestError::Malformed(_)), "{e:?}");

@@ -337,8 +337,8 @@ impl Depacketizer {
             .split_at_checked(bits / 8)
             .ok_or_else(|| malformed("AU headers run past the packet"))?;
         let mut sizes = Vec::with_capacity(headers.len() / 2);
-        for h in headers.chunks_exact(2) {
-            let h = u16::from_be_bytes([h[0], h[1]]);
+        for h in headers.as_chunks::<2>().0 {
+            let h = u16::from_be_bytes(*h);
             if h & 0x7 != 0 {
                 return Err(malformed("interleaved AAC isn't supported"));
             }
@@ -626,8 +626,8 @@ pub(super) mod tests {
         // AP (type 48): VPS and SPS.
         let ap = [&[0x60, 0x01, 0, 3][..], &vps, &[0, 3], &sps].concat();
         // FU (type 49) of an IDR_W_RADL (19) NAL unit: header 0x26 0x01.
-        let fu1 = [0x62, 0x01, 0x80 | 19, 1, 2];
-        let fu2 = [0x62, 0x01, 0x40 | 19, 3];
+        let fu1 = [0x62, 0x01, 0x80 | 0x13, 1, 2];
+        let fu2 = [0x62, 0x01, 0x40 | 0x13, 3];
         let out = push_all(
             &mut d,
             &[
@@ -837,10 +837,11 @@ pub(super) mod tests {
             }
         }
         assert!(refused);
-        assert!(d.pending.is_empty());
+        assert_eq!(d.pending, [] as [u8; 0]);
         assert_eq!(out, [Piece::Gap]);
     }
 
+    #[allow(clippy::too_many_lines)] // One table.
     #[test]
     fn malformed_packets_are_refused() {
         let bad: &[(&str, Codec, Vec<u8>)] = &[
@@ -986,11 +987,13 @@ pub(super) mod tests {
                 let mut p = if i % 2 == 0 {
                     samples[(r % 4) as usize].clone()
                 } else {
-                    (0..(r % 64) as usize).map(|_| next() as u8).collect()
+                    (0..(r % 64) as usize)
+                        .map(|_| next().to_le_bytes()[0])
+                        .collect()
                 };
                 if !p.is_empty() {
-                    let at = (next() % p.len() as u64) as usize;
-                    p[at] = next() as u8;
+                    let at = usize::try_from(next() % p.len() as u64).unwrap();
+                    p[at] = next().to_le_bytes()[0];
                     if r % 3 == 0 {
                         p.truncate(at);
                     }

@@ -538,7 +538,7 @@ mod tests {
             .unwrap();
         t.write(&rtp(96, 6, 9000, true, &[0x41, 3]), &mut out)
             .unwrap();
-        assert!(out.is_empty());
+        assert_eq!(out, []);
         t.write(&rtp(96, 7, 12000, true, &idr), &mut out).unwrap();
         t.write(&rtp(96, 8, 15000, true, &[0x41, 4]), &mut out)
             .unwrap();
@@ -553,7 +553,7 @@ mod tests {
             t.write(&rtp(96, 9, 18000, true, &bad), &mut out),
             Err(IngestError::Malformed(_))
         ));
-        assert!(out.is_empty());
+        assert_eq!(out, []);
         // Audio packets are frames of their own.
         let mut pcm = packets(Framing::Rtp, Codec::PcmMulaw);
         pcm.write(&rtp(0, 1, 160, false, &[0xff; 160]), &mut out)
