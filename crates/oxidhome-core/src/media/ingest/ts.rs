@@ -877,14 +877,19 @@ pub(super) mod tests {
         let mut out = Vec::new();
         let mut data = tables();
         data.extend(pes(VIDEO_PID, &mut 0, 0, &[0, 0, 1, 0x65, 1], false));
-        // Program 2's map (no H.264) on the same PID.
-        let mut other = psi(PMT_PID, PMT_TABLE, &[0xe1, 0, 0xf0, 0]);
-        let at = PACKET_LEN - 12;
-        other[at] = 0;
-        other[at + 1] = 2;
-        let crc = crc32_mpeg2(&other[PACKET_LEN - 16..PACKET_LEN - 4]);
-        other[PACKET_LEN - 4..].copy_from_slice(&crc.to_be_bytes());
-        data.extend(other);
+        // A map without H.264, its section (the packet's last 16 bytes)
+        // changed at `at` and its CRC recomputed.
+        let changed = |at: usize, byte: u8| {
+            let mut p = psi(PMT_PID, PMT_TABLE, &[0xe1, 0, 0xf0, 0]);
+            p[PACKET_LEN - 16 + at] = byte;
+            let crc = crc32_mpeg2(&p[PACKET_LEN - 16..PACKET_LEN - 4]);
+            p[PACKET_LEN - 4..].copy_from_slice(&crc.to_be_bytes());
+            p
+        };
+        // Program 2's, on the same PID.
+        data.extend(changed(4, 2));
+        // Section 1 of program 1's.
+        data.extend(changed(6, 1));
         data.extend(pes(VIDEO_PID, &mut 1, 3_000, &[0, 0, 1, 0x41, 1], false));
         d.push(&data, &mut out).unwrap();
         assert_eq!(

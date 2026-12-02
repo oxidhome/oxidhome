@@ -8,8 +8,8 @@
 //! whole description before anything runs, and answers `unavailable`
 //! for what this build doesn't do. Today that is everything but a
 //! [`plugin_pipe`] source of `elementary-stream`, `rtp` or `mpeg-ts`
-//! tracks without sinks: the plugin writes frames or packets, consumers
-//! read access units.
+//! tracks without sinks or steps other than a matching `demux`: the
+//! plugin writes frames or packets, consumers read access units.
 //!
 //! Feed a pipe through the device's [`PipelineHandle`] ([`pipeline`]):
 //! [`PipelineHandle::pipe`] gives one [`PipeWriter`] per track, and
