@@ -529,6 +529,10 @@ impl MediaState {
         let hub = Arc::new(Hub::new(
             tracks.iter().map(|t| t.params().clone()).collect(),
         ));
+        if plan.on_demand {
+            // Nobody watches yet.
+            hub.reset_idle();
+        }
         let pipeline = Arc::new(Pipeline {
             id: self.registry.next_id.fetch_add(1, Ordering::Relaxed),
             device: device.to_owned(),
@@ -631,12 +635,17 @@ async fn follow_demand(pipeline: &Pipeline, calls: &MediaCalls, clock: &Clock) {
                 return;
             }
             let linger = clock.sleep_until(clock.instant() + DEMAND_LINGER);
+            tokio::pin!(linger);
             tokio::select! {
-                () = linger => break,
+                () = &mut linger => {
+                    // Told before the fired sleep is dropped, so a
+                    // virtual clock settles only after it.
+                    tell(pipeline, calls, false);
+                    break;
+                }
                 back = demand.wait_for(|n| *n > 0) => if back.is_err() { return },
             }
         }
-        tell(pipeline, calls, false);
     }
 }
 

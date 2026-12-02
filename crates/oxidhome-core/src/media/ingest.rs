@@ -232,8 +232,12 @@ fn h264_dimensions(sps: &[u8]) -> Result<(u32, u32), IngestError> {
     let rbsp = decode_nal(sps).map_err(|e| malformed(format!("bad SPS: {e}")))?;
     let sps = SeqParameterSet::from_bits(BitReader::new(&*rbsp))
         .map_err(|e| malformed(format!("bad SPS: {e:?}")))?;
-    sps.pixel_dimensions()
-        .map_err(|e| malformed(format!("bad SPS: {e:?}")))
+    let (width, height) = sps
+        .pixel_dimensions()
+        .map_err(|e| malformed(format!("bad SPS: {e:?}")))?;
+    crate::native_policy::pipeline::validate_frame_size(width, height)
+        .map_err(|e| malformed(format!("bad SPS: {e}")))?;
+    Ok((width, height))
 }
 
 /// The NAL units of an Annex B byte stream: what lies between start

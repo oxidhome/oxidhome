@@ -145,6 +145,9 @@ struct HubInner {
     consumers: Vec<Arc<ConsumerSlot>>,
     /// Whether any unit was published.
     started: bool,
+    /// The source isn't wanted (no consumer, `on-demand`): what is
+    /// published is dropped, so a later viewer gets fresh frames.
+    idle: bool,
     closed: bool,
 }
 
@@ -175,6 +178,7 @@ impl Hub {
                 gop_bytes: 0,
                 consumers: Vec::new(),
                 started: false,
+                idle: false,
                 closed: false,
             }),
             demand: watch::Sender::new(0),
@@ -196,7 +200,7 @@ impl Hub {
         let starts_group = self.starts_group(unit);
         let len = cost(unit);
         let mut inner = self.lock();
-        if inner.closed {
+        if inner.closed || inner.idle {
             return;
         }
         inner.started = true;
@@ -279,6 +283,7 @@ impl Hub {
             queue.resync = queue.units.is_empty();
         }
         inner.consumers.push(Arc::clone(&slot));
+        inner.idle = false;
         // Under the lock, so concurrent changes land in order.
         self.demand.send_replace(inner.consumers.len());
         drop(inner);
@@ -295,14 +300,16 @@ impl Hub {
         drop(inner);
     }
 
-    /// Forget the cached group and that anything was published, when no
-    /// consumer is attached (the source went idle).
+    /// The source went idle: when no consumer is attached, forget the
+    /// cached group and that anything was published, and drop what is
+    /// published until a consumer comes.
     pub fn reset_idle(&self) {
         let mut inner = self.lock();
         if inner.consumers.is_empty() {
             inner.gop = VecDeque::new();
             inner.gop_bytes = 0;
             inner.started = false;
+            inner.idle = true;
         }
     }
 
@@ -505,6 +512,25 @@ mod tests {
         all.pop();
         assert_eq!(*demand.borrow(), MAX_CONSUMERS - 1);
         assert!(hub.subscribe().is_ok());
+    }
+
+    #[test]
+    fn an_idle_hub_drops_late_units() {
+        let hub = av_hub();
+        hub.publish(&unit(0, 0, true, 1));
+        hub.reset_idle();
+        assert!(!hub.started());
+        // A late write after the source was released.
+        hub.publish(&unit(0, 1, true, 1));
+        assert!(!hub.started());
+        let mut c = hub.subscribe().unwrap();
+        assert_eq!(drain(&mut c), []);
+        hub.publish(&unit(0, 2, true, 1));
+        assert_eq!(drain(&mut c), [(0, 2)]);
+        // Not while someone watches.
+        hub.reset_idle();
+        hub.publish(&unit(0, 3, false, 1));
+        assert_eq!(drain(&mut c), [(0, 3)]);
     }
 
     #[tokio::test]
