@@ -2,13 +2,33 @@
 //! [`AccessUnit`]s.
 //!
 //! Each parser works on one write at a time and keeps only what a unit
-//! split across writes needs. A malformed write is refused
-//! ([`IngestError::Malformed`]) and dropped; the pipeline goes on.
+//! split across writes needs: `elementary-stream` frames here, `rtp`
+//! packets in `rtp`, `mpeg-ts` packets in `ts`. A malformed write is
+//! refused ([`IngestError::Malformed`]) and dropped; the pipeline goes
+//! on. The RTP and MPEG-TS parsers hand video and audio units to the
+//! track ([`Piece`]), which checks video like an elementary-stream
+//! frame, so every framing yields the same access units; after a loss,
+//! video resumes at the next keyframe.
 
-use bytes::{BufMut, Bytes, BytesMut};
+mod rtp;
+mod ts;
+
+/// Packet builders for tests of the RTP and MPEG-TS pipes.
+#[cfg(test)]
+pub(crate) mod test_packets {
+    pub(crate) use super::rtp::tests::rtp;
+    pub(crate) use super::ts::tests::{VIDEO_PID, pes, tables};
+}
+
+use bytes::Bytes;
 
 use super::hub::{AccessUnit, Codec, CodecParams};
 use super::validate::{Framing, TrackPlan};
+
+/// Most bytes of one access unit put together from RTP or MPEG-TS
+/// packets (for video, its length-prefixed NAL units). A larger one is
+/// refused and video waits for the next keyframe.
+pub const MAX_UNIT_BYTES: usize = 4 << 20;
 
 /// Why a write was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -26,6 +46,30 @@ fn malformed(msg: impl Into<String>) -> IngestError {
     IngestError::Malformed(msg.into())
 }
 
+/// What the RTP and MPEG-TS parsers hand their track.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece {
+    /// Something was lost (a gap, a malformed packet): video waits for
+    /// the next keyframe.
+    Gap,
+    /// A video access unit: its NAL units, each after its length as a
+    /// 4-byte big-endian number.
+    Video { pts: u64, nals: Vec<u8> },
+    /// An audio frame.
+    Audio { pts: u64, data: Bytes },
+}
+
+/// How a track's writes are parsed.
+#[derive(Debug)]
+enum Framer {
+    /// `write-frame`: one frame per call.
+    Frames,
+    Rtp(rtp::Depacketizer),
+    Ts(ts::Demuxer),
+    /// A codec this framing can't carry (validation refuses it).
+    Unserved,
+}
+
 /// The parser of one pipe track.
 #[derive(Debug)]
 pub struct TrackIngest {
@@ -34,6 +78,10 @@ pub struct TrackIngest {
     params: CodecParams,
     /// `params` changed since [`Self::take_params`].
     params_changed: bool,
+    framer: Framer,
+    /// Drop video units until a keyframe (after a loss, and at the
+    /// start of an `rtp` or `mpeg-ts` track).
+    need_keyframe: bool,
 }
 
 impl TrackIngest {
@@ -48,12 +96,36 @@ impl TrackIngest {
             parameter_sets: Vec::new(),
             dimensions: None,
         };
+        let framer = Self::framer(&plan);
+        let need_keyframe = plan.framing != Framing::ElementaryStream && plan.codec.is_video();
         Self {
             track,
             plan,
             params,
             params_changed: false,
+            framer,
+            need_keyframe,
         }
+    }
+
+    fn framer(plan: &TrackPlan) -> Framer {
+        match plan.framing {
+            Framing::ElementaryStream => Some(Framer::Frames),
+            Framing::Rtp => {
+                rtp::Depacketizer::new(plan.codec, plan.clock_rate, plan.sample_rate, plan.channels)
+                    .map(Framer::Rtp)
+            }
+            Framing::MpegTs => ts::Demuxer::new(plan.codec, plan.sample_rate).map(Framer::Ts),
+        }
+        .unwrap_or(Framer::Unserved)
+    }
+
+    /// Forget the stream (its writer closed): the next writer starts a
+    /// new one. The parameters stay.
+    pub fn reset(&mut self) {
+        self.framer = Self::framer(&self.plan);
+        self.need_keyframe =
+            self.plan.framing != Framing::ElementaryStream && self.plan.codec.is_video();
     }
 
     /// The parameters the track starts with.
@@ -73,16 +145,49 @@ impl TrackIngest {
     ///
     /// [`IngestError`] when the chunk is refused.
     pub fn write(&mut self, data: &[u8], out: &mut Vec<AccessUnit>) -> Result<(), IngestError> {
-        let _ = (data, out);
-        match self.plan.framing {
-            Framing::ElementaryStream => Err(IngestError::WrongCall(
-                "an elementary-stream track takes write-frame",
-            )),
-            // Refused by validation until their parsers land.
-            Framing::Rtp | Framing::MpegTs => {
-                Err(IngestError::WrongCall("this host can't take this framing"))
+        let mut pieces = Vec::new();
+        let parsed = match &mut self.framer {
+            Framer::Frames => {
+                return Err(IngestError::WrongCall(
+                    "an elementary-stream track takes write-frame",
+                ));
+            }
+            Framer::Unserved => {
+                return Err(IngestError::WrongCall("this host can't take this framing"));
+            }
+            Framer::Rtp(d) => d.push(data, &mut pieces),
+            Framer::Ts(d) => d.push(data, &mut pieces),
+        };
+        let mut first = parsed.err();
+        for piece in pieces {
+            if let Err(e) = self.piece(piece, out) {
+                first.get_or_insert(e);
             }
         }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Turn what a packet parser yields into access units.
+    fn piece(&mut self, piece: Piece, out: &mut Vec<AccessUnit>) -> Result<(), IngestError> {
+        match piece {
+            Piece::Gap => self.need_keyframe = self.plan.codec.is_video(),
+            Piece::Audio { pts, data } => out.push(self.unit(pts, true, data)),
+            Piece::Video { pts, nals } => {
+                let keyframe = match self.nal_units(&split_length_prefixed(&nals)) {
+                    Ok(keyframe) => keyframe,
+                    Err(e) => {
+                        self.need_keyframe = true;
+                        return Err(e);
+                    }
+                };
+                if self.need_keyframe && !keyframe {
+                    return Ok(());
+                }
+                self.need_keyframe = false;
+                out.push(self.unit(pts, keyframe, Bytes::from(nals)));
+            }
+        }
+        Ok(())
     }
 
     /// `pipe-writer.write-frame`: one frame of an `elementary-stream`
@@ -149,15 +254,7 @@ impl TrackIngest {
         let nals = split_annex_b(data)
             .ok_or_else(|| malformed("not an Annex B access unit (no start code)"))?;
         let keyframe = self.nal_units(&nals)?;
-        // Exactly what is kept: padding around the NAL units isn't, and
-        // the hub charges units by length.
-        let mut out = BytesMut::with_capacity(nals.iter().map(|n| 4 + n.len()).sum());
-        for nal in nals {
-            let len = u32::try_from(nal.len()).map_err(|_| malformed("NAL unit too long"))?;
-            out.put_u32(len);
-            out.put_slice(nal);
-        }
-        Ok((keyframe, out.freeze()))
+        Ok((keyframe, Bytes::from(length_prefixed(&nals)?)))
     }
 
     /// Check NAL units, record their parameter sets, and say whether
@@ -215,6 +312,34 @@ impl TrackIngest {
         }
         Ok(())
     }
+}
+
+/// NAL units, each after its length as a 4-byte big-endian number.
+/// Exactly what is kept (padding around the NAL units isn't, and the hub
+/// charges units by length).
+fn length_prefixed(nals: &[&[u8]]) -> Result<Vec<u8>, IngestError> {
+    let mut out = Vec::with_capacity(nals.iter().map(|n| 4 + n.len()).sum());
+    for nal in nals {
+        let len = u32::try_from(nal.len()).map_err(|_| malformed("NAL unit too long"))?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    Ok(out)
+}
+
+/// The NAL units of what [`length_prefixed`] (or the RTP depacketizer)
+/// built.
+fn split_length_prefixed(mut data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    while let [a, b, c, d, rest @ ..] = data {
+        let len = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])).unwrap_or(usize::MAX);
+        let Some((nal, tail)) = rest.split_at_checked(len) else {
+            break;
+        };
+        nals.push(nal);
+        data = tail;
+    }
+    nals
 }
 
 fn nal_type(header: u8, h265: bool) -> u8 {
@@ -386,6 +511,87 @@ mod tests {
         );
         assert_eq!(t.params().dimensions, before.dimensions);
         assert_eq!(t.params().parameter_sets, before.parameter_sets);
+    }
+
+    fn packets(framing: Framing, codec: Codec) -> TrackIngest {
+        TrackIngest::new(
+            1,
+            TrackPlan {
+                framing,
+                ..es(codec).plan
+            },
+        )
+    }
+
+    /// RTP yields the access units elementary-stream ingest does, and
+    /// after a loss drops video until the next keyframe.
+    #[test]
+    fn rtp_units_match_elementary_stream_ones() {
+        use test_packets::rtp;
+        let idr = [0x65, 0x88, 0x84];
+        let mut frames = es(Codec::H264);
+        let expected = frames
+            .write_frame(0, false, &annex_b(&[SPS, PPS, &idr]))
+            .unwrap();
+        let mut t = packets(Framing::Rtp, Codec::H264);
+        let mut out = Vec::new();
+        // Starts at a keyframe: the leading P frame is dropped.
+        t.write(&rtp(96, 1, 0, true, &[0x41, 1]), &mut out).unwrap();
+        let stap = [&[24, 0, 24][..], SPS, &[0, 4], PPS].concat();
+        t.write(&rtp(96, 2, 3000, false, &stap), &mut out).unwrap();
+        t.write(&rtp(96, 3, 3000, true, &idr), &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, expected.data);
+        assert_eq!((out[0].track, out[0].pts, out[0].keyframe), (1, 3000, true));
+        assert_eq!(t.take_params().unwrap().dimensions, Some((160, 120)));
+        // Packet 4 lost: the P frame after it waits for the next IDR.
+        out.clear();
+        t.write(&rtp(96, 5, 6000, true, &[0x41, 2]), &mut out)
+            .unwrap();
+        t.write(&rtp(96, 6, 9000, true, &[0x41, 3]), &mut out)
+            .unwrap();
+        assert_eq!(out, []);
+        t.write(&rtp(96, 7, 12000, true, &idr), &mut out).unwrap();
+        t.write(&rtp(96, 8, 15000, true, &[0x41, 4]), &mut out)
+            .unwrap();
+        assert_eq!(
+            out.iter().map(|u| (u.pts, u.keyframe)).collect::<Vec<_>>(),
+            [(12000, true), (15000, false)]
+        );
+        // A bad SPS inside a unit is refused like a frame's.
+        out.clear();
+        let bad = [&[24, 0, 2][..], &[0x67, 0xff], &[0, 3], &idr].concat();
+        assert!(matches!(
+            t.write(&rtp(96, 9, 18000, true, &bad), &mut out),
+            Err(IngestError::Malformed(_))
+        ));
+        assert_eq!(out, []);
+        // Audio packets are frames of their own.
+        let mut pcm = packets(Framing::Rtp, Codec::PcmMulaw);
+        pcm.write(&rtp(0, 1, 160, false, &[0xff; 160]), &mut out)
+            .unwrap();
+        assert_eq!(
+            (out[0].pts, out[0].keyframe, out[0].data.len()),
+            (160, true, 160)
+        );
+        assert!(pcm.write_frame(0, true, &[1]).is_err());
+    }
+
+    #[test]
+    fn mpeg_ts_units_match_elementary_stream_ones() {
+        use test_packets::{VIDEO_PID, pes, tables};
+        let idr = [0x65, 0x88, 0x84];
+        let au = annex_b(&[SPS, PPS, &idr]);
+        let expected = es(Codec::H264).write_frame(0, false, &au).unwrap();
+        let mut t = packets(Framing::MpegTs, Codec::H264);
+        let mut out = Vec::new();
+        let mut data = tables();
+        data.extend(pes(VIDEO_PID, &mut 0, 3000, &au, true));
+        t.write(&data, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, expected.data);
+        assert_eq!((out[0].pts, out[0].keyframe), (3000, true));
+        assert!(t.take_params().is_some());
     }
 
     #[test]

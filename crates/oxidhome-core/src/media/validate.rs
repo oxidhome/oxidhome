@@ -204,9 +204,8 @@ impl Check {
         if matches!(codec, Codec::Aac | Codec::PcmS16le) && t.sample_rate.is_none() {
             self.invalid(format!("{what}: {codec:?} needs a sample rate"));
         }
-        // RTP and MPEG-TS pipes need their parsers first.
-        let served = framing == Framing::ElementaryStream
-            && matches!(
+        let served = match framing {
+            Framing::ElementaryStream => matches!(
                 codec,
                 Codec::H264
                     | Codec::H265
@@ -214,7 +213,18 @@ impl Check {
                     | Codec::PcmS16le
                     | Codec::PcmMulaw
                     | Codec::PcmAlaw
-            );
+            ),
+            Framing::Rtp => matches!(
+                codec,
+                Codec::H264
+                    | Codec::H265
+                    | Codec::PcmMulaw
+                    | Codec::PcmAlaw
+                    | Codec::Opus
+                    | Codec::Aac
+            ),
+            Framing::MpegTs => matches!(codec, Codec::H264 | Codec::H265 | Codec::Aac),
+        };
         if !served {
             self.unavailable(format!(
                 "{what}: this host can't take {codec:?} as {framing:?}"

@@ -816,14 +816,51 @@ mod tests {
                     t.format = PipeFormat::Rtp;
                     t.clock_rate = Some(8_000);
                 }),
-                "unavailable",
+                "ok",
+            ),
+            (
+                "rtp video with demux",
+                with(|p| {
+                    p.source = MediaSource::PluginPipe(PluginPipeConfig {
+                        tracks: vec![PipeTrack {
+                            format: PipeFormat::Rtp,
+                            clock_rate: Some(90_000),
+                            ..h264_es()
+                        }],
+                    });
+                    p.steps = vec![PipelineStep::Demux(ContainerFormat::Rtp)];
+                }),
+                "ok",
             ),
             (
                 "mpeg-ts pipe",
+                pipe(vec![
+                    PipeTrack {
+                        format: PipeFormat::MpegTs,
+                        ..h264_es()
+                    },
+                    PipeTrack {
+                        format: PipeFormat::MpegTs,
+                        codec: MediaCodec::Audio(AudioCodec::Aac),
+                        sample_rate: Some(48_000),
+                        ..h264_es()
+                    },
+                ]),
+                "ok",
+            ),
+            (
+                "rtp mjpeg",
                 pipe(vec![PipeTrack {
-                    format: PipeFormat::MpegTs,
+                    format: PipeFormat::Rtp,
+                    clock_rate: Some(90_000),
+                    codec: MediaCodec::Video(VideoCodec::Mjpeg),
                     ..h264_es()
                 }]),
+                "unavailable",
+            ),
+            (
+                "mpeg-ts g.711",
+                track(|t| t.format = PipeFormat::MpegTs),
                 "unavailable",
             ),
             (
@@ -1030,6 +1067,82 @@ mod tests {
         let r = st.pipeline(cam.clone()).await.map(|_| ());
         assert_eq!(kind(&r), "not-found");
         assert!(media.pipeline(&cam).is_none());
+    }
+
+    #[tokio::test]
+    async fn rtp_and_mpeg_ts_pipes_feed_the_hub() {
+        use crate::media::ingest::test_packets::{VIDEO_PID, pes, rtp, tables};
+        let (mut st, cam, media) = camera().await;
+        let rtp_video = PipeTrack {
+            format: PipeFormat::Rtp,
+            clock_rate: Some(90_000),
+            ..h264_es()
+        };
+        let rtp_audio = PipeTrack {
+            format: PipeFormat::Rtp,
+            clock_rate: Some(8_000),
+            ..pcmu_es()
+        };
+        let handle = st
+            .start_pipeline(cam.clone(), pipe(vec![rtp_video, rtp_audio]))
+            .await
+            .unwrap();
+        let mut consumer = media.subscribe(&cam).unwrap();
+        let video = st.pipe(again(&handle), 0).await.unwrap();
+        let audio = st.pipe(again(&handle), 1).await.unwrap();
+        let n = st
+            .write(again(&video), rtp(96, 1, 9_000, true, &[0x65, 0x88]))
+            .await
+            .unwrap();
+        assert_eq!(n, 14);
+        st.write(again(&audio), rtp(0, 7, 80, false, &[0xff; 160]))
+            .await
+            .unwrap();
+        // A malformed packet is refused; the pipeline goes on.
+        let r = st.write(again(&video), vec![0x80, 96, 0]).await.map(|_| ());
+        assert_eq!(kind(&r), "invalid-argument");
+        // RTP takes `write`, not `write-frame`.
+        let r = st
+            .write_frame(
+                again(&audio),
+                MediaFrame {
+                    pts: 0,
+                    keyframe: true,
+                    data: vec![0xff],
+                },
+            )
+            .await;
+        assert_eq!(kind(&r), "invalid-argument");
+        let a = consumer.try_recv().unwrap();
+        assert_eq!((a.track, a.pts, a.keyframe), (0, 9_000, true));
+        assert_eq!(&a.data[..], &[0, 0, 0, 2, 0x65, 0x88]);
+        let b = consumer.try_recv().unwrap();
+        assert_eq!((b.track, b.pts, b.data.len()), (1, 80, 160));
+        assert!(consumer.try_recv().is_none());
+        // A new writer starts a new stream: its sequence starts afresh.
+        st.close(again(&video)).await;
+        let video = st.pipe(again(&handle), 0).await.unwrap();
+        st.write(again(&video), rtp(96, 1, 18_000, true, &[0x65, 0x88]))
+            .await
+            .unwrap();
+        assert_eq!(consumer.try_recv().unwrap().pts, 18_000);
+
+        let ts = PipeTrack {
+            format: PipeFormat::MpegTs,
+            ..h264_es()
+        };
+        st.update(again(&handle), pipe(vec![ts])).await.unwrap();
+        let mut consumer = media.subscribe(&cam).unwrap();
+        let video = st.pipe(again(&handle), 0).await.unwrap();
+        let mut cc = 0;
+        let mut data = tables();
+        data.extend(pes(VIDEO_PID, &mut cc, 3_000, &[0, 0, 1, 0x65, 0x88], true));
+        st.write(again(&video), data).await.unwrap();
+        let r = st.write(again(&video), vec![0x47; 100]).await.map(|_| ());
+        assert_eq!(kind(&r), "invalid-argument", "not whole packets");
+        let a = consumer.try_recv().unwrap();
+        assert_eq!((a.track, a.pts, a.keyframe), (0, 3_000, true));
+        assert_eq!(&a.data[..], &[0, 0, 0, 2, 0x65, 0x88]);
     }
 
     #[tokio::test]

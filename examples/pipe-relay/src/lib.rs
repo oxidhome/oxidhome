@@ -2,13 +2,14 @@
 //!
 //! On `init` the plugin registers one camera with `video-stream` and
 //! `audio-stream`. The host then asks it for the camera's pipeline
-//! (`setup-pipeline`): a `plugin-pipe` source of two `elementary-stream`
-//! tracks, H.264 video and G.711 µ-law audio, `on-demand` unless the
-//! `always` config is set. When the host says the source is wanted
-//! (`on-demand-change`), the plugin takes a pipe writer per track and,
-//! on each `tick`, writes the next frame of a bundled clip (looped) and
-//! 100 ms of audio; when it is no longer wanted, it drops the writers.
-//! The host parses each frame and hands it to whoever watches.
+//! (`setup-pipeline`): a `plugin-pipe` source of two tracks, H.264 video
+//! as `elementary-stream` frames and G.711 µ-law audio as RTP packets,
+//! `on-demand` unless the `always` config is set. When the host says the
+//! source is wanted (`on-demand-change`), the plugin takes a pipe writer
+//! per track and, on each `tick`, writes the next frame of a bundled clip
+//! (looped) and 100 ms of audio in 20 ms packets; when it is no longer
+//! wanted, it drops the writers. The host parses each write and hands
+//! the access units to whoever watches.
 //!
 //! Without a camera at hand, the clip stands in for one: the same shape
 //! fits a plugin relaying frames it gets from a cloud API or a
@@ -18,7 +19,7 @@ use oxidhome_sdk::bindings::oxidhome::plugin::capabilities::CapabilitySpec;
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_sdk::bindings::oxidhome::plugin::types::Error;
 use oxidhome_sdk::streaming::media::{
-    self, ActivationPolicy, AudioCodec, MediaFrame, PipeFormat, PipeWriter, VideoCodec,
+    self, ActivationPolicy, AudioCodec, MediaFrame, PipeFormat, PipeTrack, PipeWriter, VideoCodec,
 };
 use oxidhome_sdk::{Device, Plugin, StreamingPlugin, host};
 
@@ -31,8 +32,12 @@ const AUDIO: &[u8] = include_bytes!("../media/clip.ulaw");
 const FRAME_TICKS: u64 = 9_000;
 /// Audio bytes (= samples) per tick: 100 ms at 8 kHz.
 const AUDIO_PER_TICK: usize = 800;
-/// Audio bytes per frame written: 20 ms.
+/// Audio bytes per RTP packet: 20 ms.
 const AUDIO_FRAME: usize = 160;
+/// RTP payload type of PCMU (RFC 3551).
+const PT_PCMU: u8 = 0;
+/// Any SSRC: the pipe carries one stream.
+const SSRC: u32 = 0x0f1d_4011;
 
 #[derive(Default)]
 struct PipeRelay {
@@ -43,6 +48,20 @@ struct PipeRelay {
     /// Frames and audio bytes written so far: the timestamps.
     video_frames: u64,
     audio_bytes: u64,
+    /// The next RTP sequence number.
+    seq: u16,
+}
+
+/// An RTP packet (RFC 3550) of PCMU samples: version 2, no padding,
+/// extension, CSRCs or marker.
+fn rtp_packet(seq: u16, timestamp: u32, samples: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(12 + samples.len());
+    packet.extend_from_slice(&[0x80, PT_PCMU]);
+    packet.extend_from_slice(&seq.to_be_bytes());
+    packet.extend_from_slice(&timestamp.to_be_bytes());
+    packet.extend_from_slice(&SSRC.to_be_bytes());
+    packet.extend_from_slice(samples);
+    packet
 }
 
 /// Split an Annex B stream at its access unit delimiters.
@@ -75,11 +94,16 @@ impl PipeRelay {
         for _ in 0..AUDIO_PER_TICK / AUDIO_FRAME {
             #[allow(clippy::cast_possible_truncation)]
             let at = (self.audio_bytes % AUDIO.len() as u64) as usize;
-            audio.write_frame(&MediaFrame {
-                pts: self.audio_bytes,
-                keyframe: true,
-                data: AUDIO[at..at + AUDIO_FRAME].to_vec(),
-            })?;
+            // The RTP clock is 8 kHz: one tick per sample, wrapping at
+            // 32 bits (the host extends it).
+            #[allow(clippy::cast_possible_truncation)]
+            let timestamp = self.audio_bytes as u32;
+            audio.write(&rtp_packet(
+                self.seq,
+                timestamp,
+                &AUDIO[at..at + AUDIO_FRAME],
+            ))?;
+            self.seq = self.seq.wrapping_add(1);
             self.audio_bytes += AUDIO_FRAME as u64;
         }
         Ok(())
@@ -132,7 +156,10 @@ impl StreamingPlugin for PipeRelay {
         Ok(media::plugin_pipe(
             vec![
                 media::video_track(PipeFormat::ElementaryStream, VideoCodec::H264),
-                media::audio_track(PipeFormat::ElementaryStream, AudioCodec::PcmMulaw),
+                PipeTrack {
+                    clock_rate: Some(8_000),
+                    ..media::audio_track(PipeFormat::Rtp, AudioCodec::PcmMulaw)
+                },
             ],
             if always {
                 ActivationPolicy::Always

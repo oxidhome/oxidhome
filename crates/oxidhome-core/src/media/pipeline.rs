@@ -250,7 +250,10 @@ impl Pipeline {
     /// Release track `track`'s writer.
     pub(crate) fn release(&self, track: u8) {
         if let Some(slot) = self.tracks.get(usize::from(track)) {
-            lock(slot).writer = false;
+            let mut t = lock(slot);
+            t.writer = false;
+            // The next writer's packets start a new stream.
+            t.ingest.reset();
         }
     }
 
