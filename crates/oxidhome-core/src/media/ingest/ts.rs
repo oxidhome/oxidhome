@@ -160,6 +160,7 @@ impl Demuxer {
         // but may announce a discontinuity of it.
         if pid == NULL_PID || control & 0x1 == 0 {
             if discontinuity && Some(pid) == self.es_pid {
+                self.lose(out);
                 self.cc = None;
             }
             return Ok(());
@@ -410,8 +411,9 @@ fn pes_header(p: &[u8]) -> Result<(u64, Option<usize>, &[u8]), IngestError> {
         return Err(malformed("PES packet without a PTS"));
     }
     let header_len = usize::from(*header_len);
-    if header_len < 5 {
-        return Err(malformed("PES header too short for its PTS"));
+    // A PTS, and maybe a DTS after it.
+    if header_len < if f2 & 0x40 != 0 { 10 } else { 5 } {
+        return Err(malformed("PES header too short for its timestamps"));
     }
     let data = rest
         .get(header_len..)
@@ -754,6 +756,56 @@ pub(super) mod tests {
         data.extend(p);
         data.extend(pes(VIDEO_PID, &mut 10, 3_000, &[0, 0, 1, 0x41, 1], false));
         d.push(&data, &mut out).unwrap();
+        assert_eq!(out, [Piece::Gap]);
+    }
+
+    #[test]
+    fn an_adaptation_field_discontinuity_loses_the_pes_packet() {
+        let mut d = Demuxer::new(Codec::H264, None).unwrap();
+        let mut out = Vec::new();
+        let mut data = tables();
+        data.extend(pes(VIDEO_PID, &mut 0, 0, &[0, 0, 1, 0x65, 1], false));
+        // Adaptation field only, with the discontinuity indicator.
+        let mut p = vec![SYNC, 0x01, 0x00, 0x20 | 5, 183, 0x80];
+        p.resize(PACKET_LEN, 0xff);
+        data.extend(p);
+        data.extend(pes(VIDEO_PID, &mut 3, 3_000, &[0, 0, 1, 0x41, 1], false));
+        d.push(&data, &mut out).unwrap();
+        assert_eq!(out, [Piece::Gap]);
+    }
+
+    /// ADTS with a CRC (9-byte header); one bad frame loses them all.
+    #[test]
+    fn adts_with_crc_and_all_or_nothing() {
+        let crc_frame = |body: &[u8]| {
+            let mut f = adts_frame(body);
+            f[1] = 0xf0;
+            let len = f.len() + 2;
+            f[3] = 0x80 | u8::try_from(len >> 11).unwrap();
+            f[4] = u8::try_from((len >> 3) & 0xff).unwrap();
+            f[5] = u8::try_from((len & 0x7) << 5).unwrap() | 0x1f;
+            f.splice(7..7, [0xab, 0xcd]);
+            f
+        };
+        let mut d = Demuxer::new(Codec::Aac, Some(48_000)).unwrap();
+        let mut out = Vec::new();
+        let data = [
+            tables(),
+            pes(AUDIO_PID, &mut 0, 0, &crc_frame(&[1, 2]), true),
+        ]
+        .concat();
+        d.push(&data, &mut out).unwrap();
+        assert_eq!(
+            out,
+            [Piece::Audio {
+                pts: 0,
+                data: Bytes::from_static(&[1, 2]),
+            }]
+        );
+        out.clear();
+        let frames = [crc_frame(&[1, 2]), vec![0xff, 0xf1, 0]].concat();
+        let data = pes(AUDIO_PID, &mut 1, 1_920, &frames, true);
+        assert!(d.push(&data, &mut out).is_err());
         assert_eq!(out, [Piece::Gap]);
     }
 

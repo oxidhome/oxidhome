@@ -11,8 +11,8 @@
 //! marker (or at the next timestamp when a sender sets no marker). A
 //! sequence gap, a new SSRC or a malformed packet loses the access unit
 //! in progress and the rest of its timestamp, and video waits for the
-//! next keyframe ([`Piece::Gap`]); a late or duplicate packet is dropped
-//! as well. A malformed header changes nothing: the packet it hid shows
+//! next keyframe ([`Piece::Gap`]); a late or duplicate packet is just
+//! dropped. A malformed header changes nothing: the packet it hid shows
 //! as a gap.
 //! What is held between writes is one access unit, bounded by
 //! [`MAX_UNIT_BYTES`].
@@ -117,8 +117,9 @@ impl Depacketizer {
             return Ok(());
         };
         let r = match self.payload {
-            Payload::H264 => self.video(false, &p, pts, fresh, out),
-            Payload::H265 => self.video(true, &p, pts, fresh, out),
+            // Video handles its own losses.
+            Payload::H264 => return self.video(false, &p, pts, fresh, out),
+            Payload::H265 => return self.video(true, &p, pts, fresh, out),
             Payload::G711 { channels } => {
                 if p.payload.is_empty() || !p.payload.len().is_multiple_of(channels) {
                     Err(malformed(format!(
@@ -154,8 +155,8 @@ impl Depacketizer {
         {
             let behind = p.seq.wrapping_sub(expected).cast_signed();
             if same_source && (-MAX_MISORDER..0).contains(&behind) {
-                // What it belongs to was already given up.
-                self.lose(p.ts, out);
+                // Late (its loss was already seen) or a duplicate: drop
+                // it, keeping what is in progress.
                 return None;
             }
             self.lose(p.ts, out);
@@ -193,18 +194,42 @@ impl Depacketizer {
             return Ok(());
         }
         self.skip = None;
+        let mut previous = Ok(());
         if self.pending_ts.is_some_and(|(ts, _)| ts != p.ts) {
-            // The previous unit had no marker.
             if self.fragment.is_some() {
-                return Err(malformed("a new timestamp inside a fragmented NAL unit"));
+                // A broken unit doesn't keep this one from starting.
+                self.pending.clear();
+                self.fragment = None;
+                out.push(Piece::Gap);
+                previous = Err(malformed("a new timestamp inside a fragmented NAL unit"));
+            } else {
+                // The previous unit had no marker.
+                self.flush(out);
             }
-            self.flush(out);
+            self.pending_ts = None;
         }
         self.pending_ts = Some((p.ts, pts));
+        if let Err(e) = self.video_payload(h265, p, fresh, out) {
+            self.lose(p.ts, out);
+            return previous.and(Err(e));
+        }
+        previous
+    }
+
+    fn video_payload(
+        &mut self,
+        h265: bool,
+        p: &Packet<'_>,
+        fresh: bool,
+        out: &mut Vec<Piece>,
+    ) -> Result<(), IngestError> {
         let data = p.payload;
         let header = if h265 { 2 } else { 1 };
         if data.len() < header {
             return Err(malformed("RTP payload shorter than a NAL unit header"));
+        }
+        if data[0] & 0x80 != 0 {
+            return Err(malformed("RTP payload header with the forbidden bit set"));
         }
         match (h265, nal_type(data[0], h265)) {
             (false, 1..=23) | (true, 0..=47) => self.nal(data)?,
@@ -218,7 +243,7 @@ impl Depacketizer {
                         return Err(malformed("aggregation packet cut inside a NAL unit size"));
                     };
                     let len = usize::from(u16::from_be_bytes([*a, *b]));
-                    if len == 0 || len > tail.len() {
+                    if len < header || len > tail.len() {
                         return Err(malformed(format!(
                             "aggregated NAL unit of {len} bytes in {} left",
                             tail.len()
@@ -430,10 +455,10 @@ impl Depacketizer {
                 self.pending_ts = Some((p.ts, pts));
             }
         }
-        self.pending.extend_from_slice(body);
-        if self.pending.len() > size {
+        if self.pending.len() + body.len() > size {
             return Err(malformed("AAC fragments longer than their frame"));
         }
+        self.pending.extend_from_slice(body);
         if self.pending.len() == size {
             let (_, pts) = self.pending_ts.take().unwrap_or((p.ts, pts));
             out.push(audio(pts, &self.pending));
@@ -807,8 +832,6 @@ pub(super) mod tests {
                     nals: lp(&[&[0x65, 1]]),
                 },
                 Piece::Gap,
-                Piece::Gap,
-                Piece::Gap,
                 Piece::Video {
                     pts: 3,
                     nals: lp(&[&[0x41, 4]]),
@@ -836,6 +859,98 @@ pub(super) mod tests {
         );
     }
 
+    /// A late packet doesn't undo the skipping of the unit whose
+    /// packet was lost, and a duplicate doesn't drop the unit in
+    /// progress.
+    #[test]
+    fn late_packets_keep_the_skip() {
+        let mut d = depacketizer(Codec::H264);
+        let out = push_all(
+            &mut d,
+            &[
+                rtp(96, 1, 0, true, &[0x65, 1]),
+                // 2 (ts 1) and 3 (ts 2, first half) arrive late.
+                rtp(96, 4, 2, true, &[0x41, 2]),
+                rtp(96, 3, 2, false, &[0x41, 1]),
+                rtp(96, 2, 1, true, &[0x41, 0]),
+                rtp(96, 5, 3, false, &[0x41, 3]),
+                rtp(96, 5, 3, false, &[0x41, 3]),
+                rtp(96, 6, 3, true, &[0x41, 4]),
+            ],
+        );
+        assert_eq!(
+            out,
+            [
+                Piece::Video {
+                    pts: 0,
+                    nals: lp(&[&[0x65, 1]]),
+                },
+                Piece::Gap,
+                Piece::Video {
+                    pts: 3,
+                    nals: lp(&[&[0x41, 3], &[0x41, 4]]),
+                },
+            ]
+        );
+    }
+
+    /// A unit left inside a fragmented NAL unit is lost; the next one
+    /// still starts.
+    #[test]
+    fn an_unfinished_fragment_spares_the_next_unit() {
+        let mut d = depacketizer(Codec::H264);
+        let mut out = Vec::new();
+        d.push(&rtp(96, 1, 0, false, &[0x7c, 0x85, 1]), &mut out)
+            .unwrap();
+        assert!(matches!(
+            d.push(&rtp(96, 2, 3000, true, &[0x65, 2]), &mut out),
+            Err(IngestError::Malformed(_))
+        ));
+        assert_eq!(
+            out,
+            [
+                Piece::Gap,
+                Piece::Video {
+                    pts: 3000,
+                    nals: lp(&[&[0x65, 2]]),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_ssrc_is_a_new_stream() {
+        let mut d = depacketizer(Codec::H264);
+        let other = |seq, ts, nal: &[u8]| {
+            let mut p = rtp(96, seq, ts, true, nal);
+            p[8..12].copy_from_slice(&7u32.to_be_bytes());
+            p
+        };
+        let out = push_all(
+            &mut d,
+            &[
+                rtp(96, 1, 90_000, true, &[0x65, 1]),
+                other(500, 7, &[0x65, 2]),
+                other(501, 8, &[0x65, 3]),
+            ],
+        );
+        assert_eq!(
+            out,
+            [
+                Piece::Video {
+                    pts: 90_000,
+                    nals: lp(&[&[0x65, 1]]),
+                },
+                Piece::Gap,
+                // Its clock starts over too.
+                Piece::Video {
+                    pts: 8,
+                    nals: lp(&[&[0x65, 3]]),
+                },
+            ]
+        );
+    }
+
     #[test]
     fn late_and_duplicate_audio_is_dropped() {
         let mut d = depacketizer(Codec::PcmMulaw);
@@ -855,14 +970,7 @@ pub(super) mod tests {
         };
         assert_eq!(
             out,
-            [
-                audio(0, 1),
-                Piece::Gap,
-                audio(320, 3),
-                Piece::Gap,
-                Piece::Gap,
-                audio(480, 4),
-            ]
+            [audio(0, 1), Piece::Gap, audio(320, 3), audio(480, 4),]
         );
     }
 
@@ -1003,6 +1111,16 @@ pub(super) mod tests {
                 rtp(96, 1, 0, true, &[0x60, 1, 0, 2, 0x60, 1]),
             ),
             ("truncated rtcp", Codec::H264, vec![0x80, 200]),
+            (
+                "forbidden bit on a stap-a",
+                Codec::H264,
+                rtp(96, 1, 0, true, &[0x80 | 0x18, 0, 1, 0x41]),
+            ),
+            (
+                "one-byte nal in an ap",
+                Codec::H265,
+                rtp(96, 1, 0, false, &[0x60, 1, 0, 1, 0x26]),
+            ),
             (
                 "fu-a start and end",
                 Codec::H264,
