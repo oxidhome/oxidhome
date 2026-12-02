@@ -9,11 +9,10 @@
 //! The rules here are the ones the WIT `media` and `inference` interfaces
 //! document; the WIT doc comments and these functions must agree.
 //!
-//! **Not wired in yet.** There is no media pipeline or inference runtime
-//! to call these from: only the `plugin` world is linked, and
-//! [`crate::host_impl`]'s `HostPipelineHandle` / `HostModel` are still
-//! placeholders. Phases 9/10 call these helpers before native code sees a
-//! `media-pipeline` or a `named-tensor`.
+//! Media pipelines run [`endpoint`], [`names`] and [`pipeline`] through
+//! [`crate::media::validate::validate_pipeline`] before anything starts.
+//! [`tensor`] isn't wired in yet: [`crate::host_impl`]'s `HostModel` is a
+//! placeholder until Phase 10.
 //!
 //! - [`endpoint`]: `network-endpoint` syntax and the resolved-address
 //!   policy (applied on every connection and every redirect hop).

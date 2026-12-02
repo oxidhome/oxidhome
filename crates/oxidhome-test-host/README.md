@@ -265,6 +265,19 @@ block_on(counter.init()).unwrap();
 block_on(counter.tick()).unwrap();
 ```
 
+## Media pipelines
+
+A `streaming-plugin` instance's pipelines run for real. The driver
+methods (`init`, `tick`, `send_command`, `deliver_pending_events`) make
+the `streaming` calls the supervisor would after each call:
+`setup-pipeline` for a streaming device the plugin registered, and
+`on-demand-change` when a pipeline's demand changed.
+`TestPluginInstance::pipeline(device)` shows the running pipeline's
+description and status, and `media_sink(device)` attaches a consumer
+that reads back the access units the plugin pipes in, as a viewer
+would (it counts as demand). `tests/media.rs` drives
+`examples/pipe-relay` this way.
+
 ## Limits
 
 - Time: even on a virtual clock, a guest's WASI sleep takes real time,

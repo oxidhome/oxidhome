@@ -20,6 +20,9 @@ use crate::host_impl::plugin::Plugin as PluginBindings;
 use crate::host_impl::plugin::oxidhome::plugin::devices::{Command, CommandResult};
 use crate::host_impl::plugin::oxidhome::plugin::events::Event;
 use crate::host_impl::plugin::oxidhome::plugin::types::{DeviceId, KeyValue, ServiceId};
+use crate::host_impl::streaming_plugin::exports::oxidhome::plugin::streaming::{
+    Guest as StreamingGuest, GuestIndices as StreamingIndices,
+};
 use crate::{MIN_SUPPORTED_SDK_VERSION, OXIDHOME_SDK_VERSION};
 
 use super::Engine;
@@ -201,6 +204,9 @@ pub async fn read_manifest_with_bytes(
 /// `&mut self` during host calls.
 pub struct PluginInstance {
     bindings: PluginBindings,
+    /// The `streaming` export (`setup-pipeline`, `on-demand-change`) of
+    /// a streaming-world component.
+    streaming: Option<StreamingGuest>,
     store: Store<PluginState>,
     /// Per-call liveness deadline armed before every host entry point.
     /// Fixed [`watchdog::WATCHDOG_DEFAULT`] in production; the
@@ -999,7 +1005,9 @@ impl PluginInstance {
         // Phase 8: streaming worlds get sockets, checked against the
         // effective `network` rules set just above.
         let state = if super::network::is_streaming(manifest_world) {
-            state.with_network_access(engine.tls(), engine.dns_overrides())
+            state
+                .with_network_access(engine.tls(), engine.dns_overrides())
+                .with_media(engine.media())
         } else {
             state
         };
@@ -1040,13 +1048,32 @@ impl PluginInstance {
         // legitimate instantiation is near-instant, 30 s is plenty.
         store.set_epoch_deadline(watchdog::deadline_ticks(watchdog::WATCHDOG_DEFAULT));
 
-        let bindings = PluginBindings::instantiate_async(&mut store, &component, &linker)
+        let instance = linker
+            .instantiate_async(&mut store, &component)
             .await
             .map_err(anyhow::Error::from)
             .context("instantiating plugin component")?;
+        let bindings = PluginBindings::new(&mut store, &instance)
+            .map_err(anyhow::Error::from)
+            .context("binding the plugin world's exports")?;
+        // `check_world_exports` proved a streaming component exports it.
+        let streaming = if super::network::is_streaming(manifest_world) {
+            let indices = StreamingIndices::new(&instance.instance_pre(&store))
+                .map_err(anyhow::Error::from)
+                .context("finding the streaming export")?;
+            Some(
+                indices
+                    .load(&mut store, &instance)
+                    .map_err(anyhow::Error::from)
+                    .context("binding the streaming export")?,
+            )
+        } else {
+            None
+        };
 
         Ok(Self {
             bindings,
+            streaming,
             store,
             watchdog: watchdog::WATCHDOG_DEFAULT,
         })
@@ -1438,7 +1465,116 @@ impl PluginInstance {
             }
             delivered += 1;
         }
+        self.drain_media_calls(&stop).await?;
         Ok(delivered)
+    }
+
+    /// Make the `streaming` export calls the host owes (see
+    /// `drain_media_calls`); [`Self::drain_events`] makes them
+    /// too, after the events. For hosts that drive an instance call by
+    /// call (the test host) rather than through the supervisor.
+    ///
+    /// # Errors
+    ///
+    /// When a `streaming` export traps or times out.
+    pub async fn run_media_calls(&mut self) -> anyhow::Result<()> {
+        // A few passes: a setup that starts an `always` pipeline owes an
+        // `on-demand-change` right after. Bounded, so a plugin whose
+        // calls keep owing more can't hang the caller.
+        for _ in 0..4 {
+            if self.store.data().media.calls().len() == 0 {
+                break;
+            }
+            self.drain_media_calls(&|| false).await?;
+        }
+        Ok(())
+    }
+
+    /// Make the `streaming` export calls the host owes a streaming
+    /// instance (see `runtime::media`): `setup-pipeline` for a device
+    /// registered with a stream that has no pipeline, starting what it
+    /// returns, and `on-demand-change` for its pipe sources. Stops early
+    /// once `stop()` says so; calls not made are dropped with the
+    /// instance.
+    async fn drain_media_calls(&mut self, stop: &impl Fn() -> bool) -> anyhow::Result<()> {
+        use crate::media::pipeline::MediaCall;
+        let Some(streaming) = self.streaming.clone() else {
+            return Ok(());
+        };
+        // Only the calls owed now: those the calls themselves cause wait
+        // for the next pass, so a plugin can't keep the supervisor here.
+        let owed = self.store.data().media.calls().len();
+        for _ in 0..owed {
+            if stop() {
+                return Ok(());
+            }
+            let Some(call) = self.store.data().media.calls().pop() else {
+                break;
+            };
+            let data = self.store.data();
+            let span = info_span!(
+                "plugin.streaming",
+                instance_id = %data.instance_id,
+                plugin_id = %data.manifest.plugin.id,
+            );
+            match call {
+                MediaCall::Setup(device) => {
+                    // Still this instance's, still streaming, still
+                    // without a pipeline.
+                    let wanted = data
+                        .devices
+                        .get(&data.instance_id, &device)
+                        .is_ok_and(|meta| super::media::streams(&meta.info.capabilities))
+                        && data.media.get(&device).is_none();
+                    if !wanted {
+                        continue;
+                    }
+                    self.arm_watchdog();
+                    let reply = streaming
+                        .call_setup_pipeline(&mut self.store, &device)
+                        .instrument(span.clone())
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .context("invoking plugin setup-pipeline")?;
+                    let _enter = span.enter();
+                    match reply {
+                        Ok(pipeline) => {
+                            if let Err(err) = self
+                                .store
+                                .data_mut()
+                                .start_pipeline_for(&device, pipeline, false)
+                            {
+                                tracing::warn!(
+                                    device_id = %device,
+                                    error = ?err,
+                                    "the pipeline setup-pipeline described was refused",
+                                );
+                            }
+                        }
+                        Err(msg) => {
+                            let msg = self.scrub_own_secrets(msg);
+                            tracing::info!(device_id = %device, reason = %msg, "setup-pipeline: no pipeline");
+                        }
+                    }
+                }
+                MediaCall::Demand { device, id, active } => {
+                    if !data.media.is_current(&device, id) {
+                        continue;
+                    }
+                    self.arm_watchdog();
+                    streaming
+                        .call_on_demand_change(&mut self.store, &device, active)
+                        .instrument(span)
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .context("invoking plugin on-demand-change")?;
+                }
+            }
+        }
+        if self.store.data().media.calls().len() > 0 {
+            self.store.data().media.calls().wake();
+        }
+        Ok(())
     }
 
     /// Pull every available event off each subscription's receiver,

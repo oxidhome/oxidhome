@@ -39,6 +39,10 @@ path = "tests/network.rs"
 name = "io_wakeups"
 path = "tests/io_wakeups.rs"
 
+[[test]]
+name = "media"
+path = "tests/media.rs"
+
 [dependencies]
 # The harness runs plugins on the production runtime: same loader,
 # same host-import impls, same state stores (on a throwaway state

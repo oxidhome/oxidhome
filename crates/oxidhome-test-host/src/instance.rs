@@ -99,12 +99,31 @@ impl TestPluginInstance {
 
     /// Call the plugin's `init` export.
     ///
+    /// Like the other driver methods ([`Self::tick`],
+    /// [`Self::send_command`], [`Self::deliver_pending_events`]), it then
+    /// makes the `streaming` calls the host owes a `streaming-plugin`
+    /// instance, as the daemon's supervisor does after each call:
+    /// `setup-pipeline` for each streaming device the plugin registered
+    /// without a pipeline, and `on-demand-change` when a pipeline's
+    /// demand changed.
+    ///
     /// # Errors
     ///
     /// [`TestHostError::Init`] when `init` returns an error, traps,
     /// or runs past the liveness watchdog.
     pub async fn init(&mut self) -> Result<(), TestHostError> {
-        Ok(self.inner.init().await?)
+        self.inner.init().await?;
+        self.media_calls().await
+    }
+
+    /// The `streaming` calls the supervisor makes after each call
+    /// (`setup-pipeline` for a streaming device registered without a
+    /// pipeline, `on-demand-change`); nothing for other worlds.
+    async fn media_calls(&mut self) -> Result<(), TestHostError> {
+        self.inner
+            .run_media_calls()
+            .await
+            .map_err(|e| TestHostError::call("streaming", e))
     }
 
     /// Call the plugin's `tick` export once, now. Doesn't move the
@@ -118,7 +137,8 @@ impl TestPluginInstance {
         self.inner
             .tick()
             .await
-            .map_err(|e| TestHostError::call("tick", e))
+            .map_err(|e| TestHostError::call("tick", e))?;
+        self.media_calls().await
     }
 
     /// Call the plugin's `execute-command` export for `device`. The
@@ -161,7 +181,9 @@ impl TestPluginInstance {
             },
         };
         slot.reply(&command_id, outcome);
-        result.map_err(|e| TestHostError::call("execute-command", e))
+        let result = result.map_err(|e| TestHostError::call("execute-command", e))?;
+        self.media_calls().await?;
+        Ok(result)
     }
 
     /// Publish `event` on the host's event bus, then hand this
@@ -193,10 +215,13 @@ impl TestPluginInstance {
     ///
     /// [`TestHostError::Call`] when `on-event` traps or times out.
     pub async fn deliver_pending_events(&mut self) -> Result<usize, TestHostError> {
-        self.inner
+        let delivered = self
+            .inner
             .drain_events()
             .await
-            .map_err(|e| TestHostError::call("on-event", e))
+            .map_err(|e| TestHostError::call("on-event", e))?;
+        self.media_calls().await?;
+        Ok(delivered)
     }
 
     /// Call the plugin's `on-shutdown` export, then run the host-side
@@ -219,6 +244,32 @@ impl TestPluginInstance {
     #[must_use]
     pub fn devices(&self) -> Vec<Arc<DeviceMeta>> {
         self.view().devices()
+    }
+
+    /// `device`'s running media pipeline: what the plugin described and
+    /// its status. The host starts pipelines from `setup-pipeline` when
+    /// the plugin registers a streaming device, after the call that
+    /// registered it (see [`Self::init`]).
+    #[must_use]
+    pub fn pipeline(&self, device: &str) -> Option<oxidhome_core::media::PipelineView> {
+        self.engine.media().pipeline(device)
+    }
+
+    /// A consumer of `device`'s pipeline: the access units the plugin
+    /// pipes in, as a viewer would get them (starting at a keyframe).
+    /// It counts as demand: an `on-demand` pipeline's source turns
+    /// active, and the plugin gets `on-demand-change` the next time the
+    /// instance runs host calls (e.g. [`Self::deliver_pending_events`]).
+    ///
+    /// # Errors
+    ///
+    /// [`oxidhome_core::media::MediaError`] when the device has no
+    /// pipeline or it has no room for another consumer.
+    pub fn media_sink(
+        &self,
+        device: &str,
+    ) -> Result<oxidhome_core::media::Consumer, oxidhome_core::media::MediaError> {
+        self.engine.media().subscribe(device)
     }
 
     /// Services this instance currently has registered, sorted by

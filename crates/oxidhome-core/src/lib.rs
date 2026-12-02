@@ -18,6 +18,7 @@ pub mod backup;
 pub mod clock;
 pub mod exclusive_lock;
 pub mod host_impl;
+pub mod media;
 pub mod native_policy;
 pub(crate) mod rate_bucket;
 pub mod redact;

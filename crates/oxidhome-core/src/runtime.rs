@@ -21,7 +21,7 @@ mod event_read;
 mod instance;
 mod io_wakeup;
 mod lifecycle;
-mod media_placeholder;
+mod media;
 pub(crate) mod network;
 mod plugin_stdio;
 mod registry;
@@ -187,6 +187,8 @@ pub struct Engine {
     /// Phase 8.2: TLS for streaming instances' `https://` requests —
     /// the system roots and the trust-on-first-use pins.
     tls: Arc<network::TlsClient>,
+    /// Phase 9: running media pipelines by device, and the host ceiling.
+    media: Arc<crate::media::MediaRegistry>,
     /// Test seam: the names streaming instances' lookups resolve, in
     /// place of the platform resolver. Always `None` in the daemon.
     dns: Option<Arc<network::DnsOverrides>>,
@@ -446,6 +448,7 @@ impl Engine {
         purge_tls_pins_of_removed_installations(&db, &tls_pins, &audit_log);
         Ok(Self {
             tls: Arc::new(network::TlsClient::new(Arc::new(tls_pins))),
+            media: Arc::new(crate::media::MediaRegistry::new()),
             dns: None,
             inner,
             pending_commands,
@@ -522,6 +525,13 @@ impl Engine {
     /// The TLS client streaming instances' `https://` requests use.
     pub(crate) fn tls(&self) -> Arc<network::TlsClient> {
         Arc::clone(&self.tls)
+    }
+
+    /// Running media pipelines: their descriptions and status, and
+    /// consumers of their access units.
+    #[must_use]
+    pub fn media(&self) -> Arc<crate::media::MediaRegistry> {
+        Arc::clone(&self.media)
     }
 
     /// The engine's time source (see [`crate::clock`]).
