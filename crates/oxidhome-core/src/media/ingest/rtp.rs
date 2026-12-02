@@ -262,13 +262,14 @@ impl Depacketizer {
                 if start && end {
                     return Err(malformed("a fragmentation unit can't both start and end"));
                 }
+                let nal_header = if h265 {
+                    [(data[0] & 0x81) | ((fu & 0x3f) << 1), data[1]]
+                } else {
+                    [(data[0] & 0xe0) | (fu & 0x1f), 0]
+                };
+                let nal_header = &nal_header[..header];
                 if start {
-                    let nal_header = if h265 {
-                        [(data[0] & 0x81) | ((fu & 0x3f) << 1), data[1]]
-                    } else {
-                        [(data[0] & 0xe0) | (fu & 0x1f), 0]
-                    };
-                    self.fragment_start(&nal_header[..header], body)?;
+                    self.fragment_start(nal_header, body)?;
                 } else if self.fragment.is_none() {
                     // Joined inside a fragmented NAL unit: skip its unit.
                     if fresh {
@@ -277,7 +278,7 @@ impl Depacketizer {
                     }
                     return Err(malformed("a fragmentation unit without its start"));
                 } else {
-                    self.fragment_more(body, end)?;
+                    self.fragment_more(nal_header, body, end)?;
                 }
             }
             (_, ty) => {
@@ -347,7 +348,19 @@ impl Depacketizer {
         Ok(())
     }
 
-    fn fragment_more(&mut self, body: &[u8], end: bool) -> Result<(), IngestError> {
+    fn fragment_more(
+        &mut self,
+        nal_header: &[u8],
+        body: &[u8],
+        end: bool,
+    ) -> Result<(), IngestError> {
+        if let Some(at) = self.fragment
+            && self.pending.get(at + 4..at + 4 + nal_header.len()) != Some(nal_header)
+        {
+            return Err(malformed(
+                "a fragmentation unit changed its NAL unit header",
+            ));
+        }
         self.room(body.len())?;
         self.pending.extend_from_slice(body);
         if end && let Some(at) = self.fragment.take() {
@@ -1045,6 +1058,19 @@ pub(super) mod tests {
         }
         assert!(refused);
         assert_eq!(d.pending, [] as [u8; 0]);
+        assert_eq!(out, [Piece::Gap]);
+    }
+
+    #[test]
+    fn a_fragment_changing_its_nal_header_is_refused() {
+        let mut d = Depacketizer::new(Codec::H264, 90_000, None, None).unwrap();
+        let mut out = Vec::new();
+        d.push(&rtp(96, 1, 0, false, &[0x7c, 0x85, 1]), &mut out)
+            .unwrap();
+        assert!(matches!(
+            d.push(&rtp(96, 2, 0, true, &[0x7c, 0x41, 2]), &mut out),
+            Err(IngestError::Malformed(_))
+        ));
         assert_eq!(out, [Piece::Gap]);
     }
 

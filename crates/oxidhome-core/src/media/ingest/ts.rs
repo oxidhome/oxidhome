@@ -62,7 +62,8 @@ impl Stream {
 #[derive(Debug)]
 pub(super) struct Demuxer {
     stream: Stream,
-    pmt_pid: Option<u16>,
+    /// The followed program's number and PMT PID.
+    program: Option<(u16, u16)>,
     es_pid: Option<u16>,
     /// Continuity counter of the elementary stream's last packet.
     cc: Option<u8>,
@@ -88,7 +89,7 @@ impl Demuxer {
         };
         Some(Self {
             stream,
-            pmt_pid: None,
+            program: None,
             es_pid: None,
             cc: None,
             pes_pts: None,
@@ -171,7 +172,7 @@ impl Demuxer {
             if start {
                 self.pat(payload, out)?;
             }
-        } else if Some(pid) == self.pmt_pid {
+        } else if self.program.is_some_and(|(_, pmt)| pmt == pid) {
             if start {
                 self.pmt(payload, out)?;
             }
@@ -199,30 +200,39 @@ impl Demuxer {
     }
 
     fn pat(&mut self, payload: &[u8], out: &mut Vec<Piece>) -> Result<(), IngestError> {
-        let Some(table) = section(payload, PAT_TABLE)? else {
+        let Some((_, table)) = section(payload, PAT_TABLE)? else {
             return Ok(());
         };
         if !table.len().is_multiple_of(4) {
             return Err(malformed("PAT entries are 4 bytes"));
         }
-        let pmt = table
+        let program = table
             .as_chunks::<4>()
             .0
             .iter()
             .find(|e| e[0] != 0 || e[1] != 0)
-            .map(|e| u16::from_be_bytes([e[2] & 0x1f, e[3]]))
+            .map(|e| {
+                (
+                    u16::from_be_bytes([e[0], e[1]]),
+                    u16::from_be_bytes([e[2] & 0x1f, e[3]]),
+                )
+            })
             .ok_or_else(|| malformed("the PAT lists no program"))?;
-        if self.pmt_pid != Some(pmt) {
-            self.pmt_pid = Some(pmt);
+        if self.program != Some(program) {
+            self.program = Some(program);
             self.set_es(None, out);
         }
         Ok(())
     }
 
     fn pmt(&mut self, payload: &[u8], out: &mut Vec<Piece>) -> Result<(), IngestError> {
-        let Some(table) = section(payload, PMT_TABLE)? else {
+        let Some((number, table)) = section(payload, PMT_TABLE)? else {
             return Ok(());
         };
+        // Another program's map may share the PID.
+        if self.program.is_none_or(|(followed, _)| followed != number) {
+            return Ok(());
+        }
         let [_, _, a, b, rest @ ..] = table else {
             return Err(malformed("PMT too short"));
         };
@@ -409,6 +419,9 @@ fn pes_header(p: &[u8]) -> Result<(u64, Option<usize>, &[u8]), IngestError> {
     if f1 & 0xc0 != 0x80 {
         return Err(malformed("PES packet without its optional header"));
     }
+    if f1 & 0x30 != 0 {
+        return Err(malformed("scrambled PES packet"));
+    }
     if f2 & 0x80 == 0 {
         return Err(malformed("PES packet without a PTS"));
     }
@@ -437,9 +450,10 @@ fn pes_header(p: &[u8]) -> Result<(u64, Option<usize>, &[u8]), IngestError> {
     Ok((pts, len, data))
 }
 
-/// The table data of a PSI section that starts in `payload`; `None` when
-/// the section isn't current yet.
-fn section(payload: &[u8], table: u8) -> Result<Option<&[u8]>, IngestError> {
+/// The table id extension and table data of a PSI section that starts in
+/// `payload`; `None` when the section isn't current yet or isn't the
+/// table's first (only the first is read).
+fn section(payload: &[u8], table: u8) -> Result<Option<(u16, &[u8])>, IngestError> {
     let (&pointer, rest) = payload
         .split_first()
         .ok_or_else(|| malformed("PSI packet without a pointer field"))?;
@@ -466,10 +480,10 @@ fn section(payload: &[u8], table: u8) -> Result<Option<&[u8]>, IngestError> {
     if crc32_mpeg2(s) != 0 {
         return Err(malformed("PSI section CRC mismatch"));
     }
-    if s[5] & 0x1 == 0 {
+    if s[5] & 0x1 == 0 || s[6] != 0 {
         return Ok(None);
     }
-    Ok(Some(&s[8..s.len() - 4]))
+    Ok(Some((u16::from_be_bytes([s[3], s[4]]), &s[8..s.len() - 4])))
 }
 
 /// CRC-32/MPEG-2; over a section with its CRC, 0.
@@ -855,6 +869,33 @@ pub(super) mod tests {
         );
     }
 
+    /// The map of another program on the same PID, and later sections
+    /// of a table, are ignored.
+    #[test]
+    fn other_programs_and_sections_are_ignored() {
+        let mut d = Demuxer::new(Codec::H264, None).unwrap();
+        let mut out = Vec::new();
+        let mut data = tables();
+        data.extend(pes(VIDEO_PID, &mut 0, 0, &[0, 0, 1, 0x65, 1], false));
+        // Program 2's map (no H.264) on the same PID.
+        let mut other = psi(PMT_PID, PMT_TABLE, &[0xe1, 0, 0xf0, 0]);
+        let at = PACKET_LEN - 12;
+        other[at] = 0;
+        other[at + 1] = 2;
+        let crc = crc32_mpeg2(&other[PACKET_LEN - 16..PACKET_LEN - 4]);
+        other[PACKET_LEN - 4..].copy_from_slice(&crc.to_be_bytes());
+        data.extend(other);
+        data.extend(pes(VIDEO_PID, &mut 1, 3_000, &[0, 0, 1, 0x41, 1], false));
+        d.push(&data, &mut out).unwrap();
+        assert_eq!(
+            out,
+            [Piece::Video {
+                pts: 0,
+                nals: lp(&[&[0x65, 1]]),
+            }]
+        );
+    }
+
     #[test]
     fn the_pts_extends_past_the_wrap() {
         let mut d = Demuxer::new(Codec::H264, None).unwrap();
@@ -887,8 +928,14 @@ pub(super) mod tests {
         short_syntax[PACKET_LEN - 15] &= 0x7f;
         let crc = crc32_mpeg2(&short_syntax[PACKET_LEN - 16..PACKET_LEN - 4]);
         short_syntax[PACKET_LEN - 4..].copy_from_slice(&crc.to_be_bytes());
+        let mut pes_scrambled = pes_bytes(0, &[0, 0, 1, 0x65], true);
+        pes_scrambled[6] |= 0x10;
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("empty", Vec::new()),
+            (
+                "pes scrambled",
+                [good.clone(), packet(VIDEO_PID, true, 0, &pes_scrambled)].concat(),
+            ),
             (
                 "pts and dts in 5 bytes",
                 [good.clone(), packet(VIDEO_PID, true, 0, &pts_dts)].concat(),
