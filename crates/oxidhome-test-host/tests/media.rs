@@ -39,17 +39,17 @@ fn drain(consumer: &mut Consumer) -> Vec<AccessUnit> {
     std::iter::from_fn(|| consumer.try_recv()).collect()
 }
 
-/// Yield until the pipeline's demand task has told the instance.
+/// Wait (real time) until the pipeline reaches a status.
 async fn until_status(
     instance: &TestPluginInstance,
     camera: &str,
     want: fn(&PipelineStatus) -> bool,
 ) {
-    for _ in 0..1_000 {
+    for _ in 0..10_000 {
         if want(&instance.pipeline(camera).expect("pipeline").status) {
             return;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     panic!(
         "status stayed {:?}",
@@ -133,12 +133,14 @@ async fn on_demand_pipe_streams_while_watched() {
     drop(sink);
     drop(late);
     // Let the demand task start the linger timer.
-    for _ in 0..1_000 {
-        if clock.next_deadline().is_some_and(|d| d >= linger) {
+    let timers = clock.pending_timers();
+    for _ in 0..10_000 {
+        if clock.pending_timers() > timers {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    assert!(clock.next_deadline().is_some_and(|d| d >= linger), "linger armed");
     host.advance(Duration::from_millis(9_999)).await.unwrap();
     assert!(matches!(
         instance.pipeline(&camera).unwrap().status,

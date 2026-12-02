@@ -1478,7 +1478,16 @@ impl PluginInstance {
     ///
     /// When a `streaming` export traps or times out.
     pub async fn run_media_calls(&mut self) -> anyhow::Result<()> {
-        self.drain_media_calls(&|| false).await
+        // A few passes: a setup that starts an `always` pipeline owes an
+        // `on-demand-change` right after. Bounded, so a plugin whose
+        // calls keep owing more can't hang the caller.
+        for _ in 0..4 {
+            if self.store.data().media.calls().len() == 0 {
+                break;
+            }
+            self.drain_media_calls(&|| false).await?;
+        }
+        Ok(())
     }
 
     /// Make the `streaming` export calls the host owes a streaming
@@ -1492,7 +1501,13 @@ impl PluginInstance {
         let Some(streaming) = self.streaming.clone() else {
             return Ok(());
         };
-        while !stop() {
+        // Only the calls owed now: those the calls themselves cause wait
+        // for the next pass, so a plugin can't keep the supervisor here.
+        let owed = self.store.data().media.calls().len();
+        for _ in 0..owed {
+            if stop() {
+                return Ok(());
+            }
             let Some(call) = self.store.data().media.calls().pop() else {
                 break;
             };
@@ -1555,6 +1570,9 @@ impl PluginInstance {
                         .context("invoking plugin on-demand-change")?;
                 }
             }
+        }
+        if self.store.data().media.calls().len() > 0 {
+            self.store.data().media.calls().wake();
         }
         Ok(())
     }

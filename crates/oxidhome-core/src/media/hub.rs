@@ -2,7 +2,8 @@
 //! its consumers read.
 //!
 //! Every consumer has its own queue of [`AccessUnit`]s, bounded by bytes
-//! ([`CONSUMER_QUEUE_BYTES`]). The units' payloads are shared
+//! ([`CONSUMER_QUEUE_BYTES`], each unit charged [`UNIT_OVERHEAD`] on top
+//! of its payload, so tiny units can't pile up). The units' payloads are shared
 //! ([`Bytes`]), so a unit queued for eight consumers is stored once. A
 //! consumer that falls that far behind loses its queue and skips ahead
 //! to the next keyframe; the source never waits for it.
@@ -20,12 +21,22 @@ use tokio::sync::{Notify, watch};
 
 /// Most consumers attached to one pipeline at once.
 pub const MAX_CONSUMERS: usize = 8;
-/// Most bytes of one track in the group-of-pictures cache. A group that
-/// grows past it is dropped, and the cache restarts at the next keyframe.
-pub const GOP_CACHE_BYTES_PER_TRACK: usize = 8 << 20;
+/// Most bytes in the group-of-pictures cache, every track together. A
+/// group that grows past it is dropped, and the cache restarts at the
+/// next keyframe. Below [`CONSUMER_QUEUE_BYTES`], so a new consumer's
+/// queue starts with room to spare.
+pub const GOP_CACHE_BYTES: usize = 8 << 20;
 /// Most bytes queued for one consumer before it is dropped back to the
 /// next keyframe.
 pub const CONSUMER_QUEUE_BYTES: usize = 16 << 20;
+/// What a unit costs in the cache and the queues besides its payload:
+/// its slot and the payload's shared allocation.
+pub const UNIT_OVERHEAD: usize = 64;
+
+/// What `unit` counts against the byte bounds.
+fn cost(unit: &AccessUnit) -> usize {
+    unit.data.len() + UNIT_OVERHEAD
+}
 
 /// The codecs the host pipeline knows: the WIT `video-codec` and
 /// `audio-codec` enums.
@@ -130,7 +141,7 @@ struct HubInner {
     params: Vec<CodecParams>,
     /// The current group of pictures, in arrival order.
     gop: VecDeque<AccessUnit>,
-    gop_bytes: Vec<usize>,
+    gop_bytes: usize,
     consumers: Vec<Arc<ConsumerSlot>>,
     /// Whether any unit was published.
     started: bool,
@@ -156,13 +167,12 @@ impl Hub {
             .iter()
             .position(|p| p.codec.is_video())
             .and_then(|i| u8::try_from(i).ok());
-        let tracks = params.len();
         Self {
             lead,
             inner: Mutex::new(HubInner {
                 params,
                 gop: VecDeque::new(),
-                gop_bytes: vec![0; tracks],
+                gop_bytes: 0,
                 consumers: Vec::new(),
                 started: false,
                 closed: false,
@@ -184,26 +194,22 @@ impl Hub {
     /// Hand a unit to every consumer and the group cache.
     pub fn publish(&self, unit: &AccessUnit) {
         let starts_group = self.starts_group(unit);
-        let len = unit.data.len();
+        let len = cost(unit);
         let mut inner = self.lock();
         if inner.closed {
             return;
         }
         inner.started = true;
-        let track = usize::from(unit.track);
         if starts_group {
             inner.gop.clear();
-            inner.gop_bytes.iter_mut().for_each(|b| *b = 0);
+            inner.gop_bytes = 0;
         }
         if starts_group || !inner.gop.is_empty() {
-            let bytes = inner.gop_bytes.get(track).copied().unwrap_or(0) + len;
-            if bytes > GOP_CACHE_BYTES_PER_TRACK {
-                inner.gop.clear();
-                inner.gop_bytes.iter_mut().for_each(|b| *b = 0);
+            if inner.gop_bytes + len > GOP_CACHE_BYTES {
+                inner.gop = VecDeque::new();
+                inner.gop_bytes = 0;
             } else {
-                if let Some(b) = inner.gop_bytes.get_mut(track) {
-                    *b = bytes;
-                }
+                inner.gop_bytes += len;
                 inner.gop.push_back(unit.clone());
             }
         }
@@ -216,7 +222,7 @@ impl Hub {
                 queue.resync = false;
             }
             if queue.bytes + len > CONSUMER_QUEUE_BYTES {
-                queue.units.clear();
+                queue.units = VecDeque::new();
                 queue.bytes = 0;
                 queue.resync = !starts_group;
                 if !starts_group {
@@ -268,14 +274,14 @@ impl Hub {
         {
             let mut queue = slot.lock();
             queue.units.extend(inner.gop.iter().cloned());
-            queue.bytes = inner.gop_bytes.iter().sum();
+            queue.bytes = inner.gop_bytes;
             // With no group cached, wait for one to start.
             queue.resync = queue.units.is_empty();
         }
         inner.consumers.push(Arc::clone(&slot));
-        let count = inner.consumers.len();
+        // Under the lock, so concurrent changes land in order.
+        self.demand.send_replace(inner.consumers.len());
         drop(inner);
-        self.demand.send_replace(count);
         Ok(Consumer {
             hub: Arc::clone(self),
             slot,
@@ -285,9 +291,8 @@ impl Hub {
     fn unsubscribe(&self, slot: &Arc<ConsumerSlot>) {
         let mut inner = self.lock();
         inner.consumers.retain(|s| !Arc::ptr_eq(s, slot));
-        let count = inner.consumers.len();
+        self.demand.send_replace(inner.consumers.len());
         drop(inner);
-        self.demand.send_replace(count);
     }
 
     /// How many consumers are attached, as it changes.
@@ -320,7 +325,7 @@ impl Consumer {
     pub fn try_recv(&mut self) -> Option<AccessUnit> {
         let mut queue = self.slot.lock();
         let unit = queue.units.pop_front()?;
-        queue.bytes -= unit.data.len();
+        queue.bytes -= cost(&unit);
         Some(unit)
     }
 
@@ -332,7 +337,7 @@ impl Consumer {
             {
                 let mut queue = self.slot.lock();
                 if let Some(unit) = queue.units.pop_front() {
-                    queue.bytes -= unit.data.len();
+                    queue.bytes -= cost(&unit);
                     return Some(unit);
                 }
                 if queue.closed {
@@ -438,13 +443,13 @@ mod tests {
     }
 
     #[test]
-    fn gop_cache_is_bounded_per_track() {
+    fn gop_cache_is_bounded() {
         let hub = av_hub();
-        hub.publish(&unit(0, 0, true, GOP_CACHE_BYTES_PER_TRACK - 10));
-        hub.publish(&unit(1, 1, true, 100)); // other track: own budget
+        hub.publish(&unit(0, 0, true, GOP_CACHE_BYTES - 3 * UNIT_OVERHEAD - 110));
+        hub.publish(&unit(1, 1, true, 100)); // other tracks count too
         hub.publish(&unit(0, 2, false, 10));
         assert_eq!(drain(&mut hub.subscribe().unwrap()).len(), 3);
-        hub.publish(&unit(0, 3, false, 1)); // one byte over
+        hub.publish(&unit(0, 3, false, 0)); // its overhead is over
         assert_eq!(drain(&mut hub.subscribe().unwrap()), []);
         // Restarts at the next keyframe.
         hub.publish(&unit(0, 4, false, 1));
@@ -457,7 +462,7 @@ mod tests {
         let hub = av_hub();
         let mut slow = hub.subscribe().unwrap();
         let mut fast = hub.subscribe().unwrap();
-        let chunk = CONSUMER_QUEUE_BYTES / 4;
+        let chunk = CONSUMER_QUEUE_BYTES / 4 - UNIT_OVERHEAD;
         hub.publish(&unit(0, 0, true, chunk));
         for pts in 1..4 {
             hub.publish(&unit(0, pts, false, chunk));

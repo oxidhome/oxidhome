@@ -107,7 +107,10 @@ impl host_media::Host for PluginState {
         pipeline: media::MediaPipeline,
     ) -> Result<Resource<PipelineHandle>, types::Error> {
         self.start_pipeline_for(&device, pipeline, false)?;
-        self.handle(&device)
+        self.handle(&device).inspect_err(|_| {
+            // No handle, no pipeline.
+            self.media.stop(&device);
+        })
     }
 
     async fn pipeline(
@@ -156,6 +159,11 @@ impl media::HostPipelineHandle for PluginState {
             self.media.get(&device).cloned().ok_or_else(|| {
                 types::Error::NotFound(format!("device {device} has no pipeline"))
             })?;
+        if pipeline.ended().is_some() {
+            return Err(types::Error::Unavailable(
+                "the pipeline failed (update restarts it)".into(),
+            ));
+        }
         pipeline
             .claim(track)
             .map_err(types::Error::InvalidArgument)?;

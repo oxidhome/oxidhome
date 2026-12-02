@@ -144,15 +144,13 @@ impl TrackIngest {
     fn annex_b(&mut self, data: &[u8]) -> Result<(bool, Bytes), IngestError> {
         let nals = split_annex_b(data)
             .ok_or_else(|| malformed("not an Annex B access unit (no start code)"))?;
+        let keyframe = self.nal_units(&nals)?;
         let mut out = BytesMut::with_capacity(data.len() + 4 * nals.len());
-        let mut nal_list = Vec::with_capacity(nals.len());
         for nal in nals {
-            nal_list.push(nal);
             let len = u32::try_from(nal.len()).map_err(|_| malformed("NAL unit too long"))?;
             out.put_u32(len);
             out.put_slice(nal);
         }
-        let keyframe = self.nal_units(&nal_list)?;
         Ok((keyframe, out.freeze()))
     }
 
@@ -193,15 +191,18 @@ impl TrackIngest {
             .iter()
             .map(|s| (nal_type(s[0], h265), s.clone()))
             .collect();
+        // Nothing changes unless every set parses.
+        let mut dimensions = self.params.dimensions;
         for &(ty, nal) in sets {
             if !h265 && ty == 7 {
-                self.params.dimensions = Some(h264_dimensions(nal)?);
+                dimensions = Some(h264_dimensions(nal)?);
             }
             current.retain(|(t, _)| *t != ty);
             current.push((ty, Bytes::copy_from_slice(nal)));
         }
         current.sort_by_key(|(t, _)| *t);
         let next: Vec<Bytes> = current.into_iter().map(|(_, s)| s).collect();
+        self.params.dimensions = dimensions;
         if next != self.params.parameter_sets {
             self.params.parameter_sets = next;
             self.params_changed = true;
@@ -358,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_parameter_set_changes_nothing() {
+        let mut t = es(Codec::H264);
+        t.write_frame(0, true, &annex_b(&[SPS, PPS, &[0x65, 0x88]]))
+            .unwrap();
+        let before = t.params().clone();
+        let other = [0x67, 0x42, 0xc0, 0x1e, 0xda];
+        assert!(
+            t.write_frame(1, true, &annex_b(&[&other, &[0x67, 0xff], &[0x65, 0x88]]))
+                .is_err()
+        );
+        assert_eq!(t.params().dimensions, before.dimensions);
+        assert_eq!(t.params().parameter_sets, before.parameter_sets);
+    }
+
+    #[test]
     fn malformed_frames_are_refused() {
         let mut t = es(Codec::H264);
         assert!(matches!(
@@ -386,6 +402,20 @@ mod tests {
         let mut pcm = es(Codec::PcmS16le);
         assert!(pcm.write_frame(0, false, &[1, 2, 3, 4]).is_ok());
         assert!(pcm.write_frame(0, false, &[1, 2, 3]).is_err());
+        let mut stereo = TrackIngest::new(
+            0,
+            TrackPlan {
+                channels: Some(2),
+                ..es(Codec::PcmS16le).plan
+            },
+        );
+        assert!(stereo.write_frame(0, false, &[0; 8]).is_ok());
+        assert!(
+            stereo.write_frame(0, false, &[0; 6]).is_err(),
+            "half a frame"
+        );
+        let mut h265 = es(Codec::H265);
+        assert!(h265.write_frame(0, true, &annex_b(&[&[0x26]])).is_err());
         let mut mulaw = es(Codec::PcmMulaw);
         let au = mulaw.write_frame(160, false, &[0xff; 160]).unwrap();
         assert!(au.keyframe);

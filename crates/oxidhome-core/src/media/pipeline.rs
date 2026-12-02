@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::clock::Clock;
 use crate::host_impl::streaming_plugin::oxidhome::plugin::media as wit;
@@ -155,7 +155,7 @@ pub struct TalkbackReader {
 
 /// How a pipeline ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum End {
+pub(crate) enum End {
     Failed(String),
     Stopped,
 }
@@ -180,6 +180,8 @@ pub struct Pipeline {
     hub: Arc<Hub>,
     tracks: Vec<Mutex<Track>>,
     end: Mutex<Option<End>>,
+    /// Set once the pipeline ended: stops its task.
+    done: watch::Sender<bool>,
     /// The pipe source is wanted (`on-demand-change(true)` sent last).
     active: AtomicBool,
     clock: Clock,
@@ -200,7 +202,7 @@ impl Pipeline {
         }
     }
 
-    fn ended(&self) -> Option<End> {
+    pub(crate) fn ended(&self) -> Option<End> {
         lock(&self.end).clone()
     }
 
@@ -215,6 +217,7 @@ impl Pipeline {
         }
         *slot = Some(end);
         drop(slot);
+        self.done.send_replace(true);
         self.hub.close();
     }
 
@@ -379,6 +382,16 @@ impl MediaCalls {
     pub(crate) fn pop(&self) -> Option<MediaCall> {
         lock(&self.queue).pop_front()
     }
+
+    /// How many calls are owed.
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.queue).len()
+    }
+
+    /// Get the supervisor to come back for what is owed.
+    pub(crate) fn wake(&self) {
+        self.wake.notify_one();
+    }
 }
 
 /// A pipeline the instance runs: dropping it stops the pipeline, its
@@ -437,9 +450,10 @@ impl MediaState {
         self.running.get(device).map(|r| &r.pipeline)
     }
 
-    /// Whether pipeline `id` is still `device`'s.
+    /// Whether pipeline `id` is still `device`'s, and runs.
     pub(crate) fn is_current(&self, device: &str, id: u64) -> bool {
-        self.get(device).is_some_and(|p| p.id == id)
+        self.get(device)
+            .is_some_and(|p| p.id == id && p.ended().is_none())
     }
 
     /// Ask the supervisor for `setup-pipeline(device)` when the device
@@ -523,6 +537,7 @@ impl MediaState {
                 .collect(),
             plan,
             end: Mutex::new(None),
+            done: watch::Sender::new(false),
             active: AtomicBool::new(false),
             clock: clock.clone(),
         });
@@ -577,9 +592,14 @@ fn spawn_task(
     clock: Clock,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut done = pipeline.done.subscribe();
         let run = AssertUnwindSafe(follow_demand(&pipeline, &calls, &clock)).catch_unwind();
-        if run.await.is_err() {
-            pipeline.fail("the pipeline task panicked");
+        tokio::select! {
+            r = run => if r.is_err() {
+                pipeline.fail("the pipeline task panicked");
+            },
+            // Failed or stopped: nothing more to tell.
+            _ = done.wait_for(|d| *d) => {}
         }
     })
 }
@@ -793,6 +813,37 @@ mod tests {
             Some(MediaCall::Demand { active: false, .. })
         ));
         assert!(matches!(p.status(), wit::PipelineStatus::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_failed_pipeline_tells_nothing_more_and_restarts_in_place() {
+        let vc = crate::clock::VirtualClock::new();
+        let registry = Arc::new(MediaRegistry::new());
+        let mut s = state(&registry);
+        start_on(&mut s, "cam", ActivationPolicy::OnDemand, vc.clone().into()).unwrap();
+        let p = Arc::clone(s.get("cam").unwrap());
+        let c = registry.subscribe("cam").unwrap();
+        settle().await;
+        let Some(MediaCall::Demand { id, .. }) = s.calls().pop() else {
+            panic!("no demand");
+        };
+        p.fail("test");
+        assert!(!s.is_current("cam", id), "a failed pipeline gets no calls");
+        drop(c);
+        settle().await;
+        vc.advance(DEMAND_LINGER * 2);
+        settle().await;
+        assert_eq!(s.calls().pop(), None);
+        assert_eq!(vc.pending_timers(), 0, "the task ended");
+        assert!(matches!(p.status(), wit::PipelineStatus::Failed(_)));
+        // Restarting keeps its one place under the ceilings.
+        assert_eq!(registry.running(), 1);
+        start_on(&mut s, "cam", ActivationPolicy::OnDemand, vc.clone().into()).unwrap();
+        assert_eq!(registry.running(), 1);
+        assert!(matches!(
+            s.get("cam").unwrap().status(),
+            wit::PipelineStatus::Idle
+        ));
     }
 
     #[tokio::test]
