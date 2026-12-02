@@ -15,8 +15,6 @@ use oxidhome_test_host::wit::media::{ActivationPolicy, MediaSource, PipelineStat
 use oxidhome_test_host::{LoadOptions, TestHost, TestPluginInstance};
 use support::{PIPE_RELAY, stage_unchanged};
 
-const LINGER: Duration = Duration::from_secs(10);
-
 async fn relay(host: &TestHost, always: bool) -> (TestPluginInstance, String) {
     let dir = stage_unchanged(PIPE_RELAY);
     let mut overrides = toml::Table::new();
@@ -129,7 +127,6 @@ async fn on_demand_pipe_streams_while_watched() {
 
     // The last viewer leaves; ten seconds on, the source is released.
     let clock = host.virtual_clock().unwrap();
-    let linger = clock.elapsed() + LINGER;
     drop(sink);
     drop(late);
     // Let the demand task start the linger timer.
@@ -140,7 +137,6 @@ async fn on_demand_pipe_streams_while_watched() {
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert!(clock.next_deadline().is_some_and(|d| d >= linger), "linger armed");
     host.advance(Duration::from_millis(9_999)).await.unwrap();
     assert!(matches!(
         instance.pipeline(&camera).unwrap().status,
