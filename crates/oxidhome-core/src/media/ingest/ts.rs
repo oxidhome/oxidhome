@@ -109,7 +109,6 @@ impl Demuxer {
         let mut first = None;
         for packet in data.as_chunks::<PACKET_LEN>().0 {
             if let Err(e) = self.packet(packet, out) {
-                self.lose(out);
                 first.get_or_insert(e);
             }
         }
@@ -124,9 +123,15 @@ impl Demuxer {
         out.push(Piece::Gap);
     }
 
+    /// A packet that can't be read: it may have been the stream's.
+    fn unreadable(&mut self, out: &mut Vec<Piece>, why: &str) -> IngestError {
+        self.lose(out);
+        malformed(why)
+    }
+
     fn packet(&mut self, p: &[u8], out: &mut Vec<Piece>) -> Result<(), IngestError> {
         if p[0] != SYNC {
-            return Err(malformed("a transport stream packet starts with 0x47"));
+            return Err(self.unreadable(out, "a transport stream packet starts with 0x47"));
         }
         let pid = u16::from_be_bytes([p[1] & 0x1f, p[2]]);
         if p[1] & 0x80 != 0 {
@@ -139,7 +144,7 @@ impl Demuxer {
         let start = p[1] & 0x40 != 0;
         let control = (p[3] >> 4) & 0x3;
         if control == 0 {
-            return Err(malformed("reserved adaptation_field_control"));
+            return Err(self.unreadable(out, "reserved adaptation_field_control"));
         }
         let mut at = 4;
         let mut discontinuity = false;
@@ -147,12 +152,16 @@ impl Demuxer {
             let len = usize::from(p[4]);
             at = 5 + len;
             if at > PACKET_LEN {
-                return Err(malformed("adaptation field past the packet"));
+                return Err(self.unreadable(out, "adaptation field past the packet"));
             }
             discontinuity = len > 0 && p[5] & 0x80 != 0;
         }
-        // Packets without payload don't advance the continuity counter.
+        // Packets without payload don't advance the continuity counter,
+        // but may announce a discontinuity of it.
         if pid == NULL_PID || control & 0x1 == 0 {
+            if discontinuity && Some(pid) == self.es_pid {
+                self.cc = None;
+            }
             return Ok(());
         }
         let payload = &p[at..];
@@ -166,10 +175,13 @@ impl Demuxer {
             }
         } else if Some(pid) == self.es_pid {
             if p[3] & 0xc0 != 0 {
-                return Err(malformed("scrambled elementary stream"));
+                return Err(self.unreadable(out, "scrambled elementary stream"));
             }
             let cc = p[3] & 0x0f;
-            if let Some(last) = self.cc
+            if discontinuity && !start {
+                // What follows doesn't continue the open PES packet.
+                self.lose(out);
+            } else if let Some(last) = self.cc
                 && !discontinuity
             {
                 if cc == last {
@@ -248,22 +260,55 @@ impl Demuxer {
 
     fn es(&mut self, payload: &[u8], start: bool, out: &mut Vec<Piece>) -> Result<(), IngestError> {
         if start {
-            // A PES packet of unknown length ends where the next starts.
-            self.finish(out)?;
-            let (pts, len, data) = pes_header(payload)?;
-            self.pes_pts = Some(self.extend(pts));
-            self.pes_len = len;
-            self.append(data)?;
-        } else if self.pes_pts.is_some() {
-            self.append(payload)?;
-        } else {
+            // A PES packet of unknown length ends where the next starts;
+            // a broken one doesn't keep the next from starting.
+            let previous = self.close(out);
+            let started = match pes_header(payload) {
+                Ok((pts, len, data)) => {
+                    self.pes_pts = Some(self.extend(pts));
+                    self.pes_len = len;
+                    self.append(data)
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = started {
+                self.lose(out);
+                return previous.and(Err(e));
+            }
+            let done = self.close_if_whole(out);
+            return previous.and(done);
+        }
+        if self.pes_pts.is_none() {
             // Joined inside a PES packet: wait for the next.
             return Ok(());
         }
+        if let Err(e) = self.append(payload) {
+            self.lose(out);
+            return Err(e);
+        }
+        self.close_if_whole(out)
+    }
+
+    /// Close a PES packet that has the length it declared.
+    fn close_if_whole(&mut self, out: &mut Vec<Piece>) -> Result<(), IngestError> {
         if self.pes_len.is_some_and(|len| len == self.pes.len()) {
-            self.finish(out)?;
+            return self.close(out);
         }
         Ok(())
+    }
+
+    /// End the PES packet in progress, if any: hand it on, or lose it
+    /// when it's short of its declared length or malformed.
+    fn close(&mut self, out: &mut Vec<Piece>) -> Result<(), IngestError> {
+        if self.pes_pts.is_some() && self.pes_len.is_some_and(|len| len != self.pes.len()) {
+            self.lose(out);
+            return Err(malformed("PES packet shorter than its declared length"));
+        }
+        let r = self.finish(out);
+        if r.is_err() {
+            out.push(Piece::Gap);
+        }
+        r
     }
 
     fn append(&mut self, data: &[u8]) -> Result<(), IngestError> {
@@ -316,8 +361,13 @@ impl Demuxer {
     }
 }
 
-/// The ADTS frames of a PES payload, as raw AAC frames.
+/// The ADTS frames of a PES payload, as raw AAC frames; none when one is
+/// malformed.
 fn adts(mut data: &[u8], pts: u64, step: u64, out: &mut Vec<Piece>) -> Result<(), IngestError> {
+    if data.is_empty() {
+        return Err(malformed("empty AAC PES packet"));
+    }
+    let mut frames = Vec::new();
     let mut pts = pts;
     while !data.is_empty() {
         let [s0, s1, _, s3, s4, s5, s6, ..] = *data else {
@@ -336,13 +386,14 @@ fn adts(mut data: &[u8], pts: u64, step: u64, out: &mut Vec<Piece>) -> Result<()
         if len <= header || len > data.len() {
             return Err(malformed(format!("bad ADTS frame length {len}")));
         }
-        out.push(Piece::Audio {
+        frames.push(Piece::Audio {
             pts,
             data: Bytes::copy_from_slice(&data[header..len]),
         });
         pts = pts.saturating_add(step);
         data = &data[len..];
     }
+    out.extend(frames);
     Ok(())
 }
 
@@ -654,6 +705,58 @@ pub(super) mod tests {
         );
     }
 
+    /// A broken PES packet is lost without taking the next one with it.
+    #[test]
+    fn a_broken_pes_packet_spares_the_next() {
+        let mut d = Demuxer::new(Codec::H264, None).unwrap();
+        let mut out = Vec::new();
+        let mut cc = 0;
+        let mut data = tables();
+        // A bounded PES packet cut short by the next start.
+        let short = pes(
+            VIDEO_PID,
+            &mut cc,
+            0,
+            &[&[0, 0, 1, 0x65][..], &[1; 400]].concat(),
+            true,
+        );
+        data.extend_from_slice(&short[..PACKET_LEN]);
+        cc = 1;
+        // An unbounded one that isn't Annex B, ended by a good one.
+        data.extend(pes(VIDEO_PID, &mut cc, 3_000, &[0x65, 1], false));
+        data.extend(pes(VIDEO_PID, &mut cc, 6_000, &[0, 0, 1, 0x65, 2], true));
+        assert!(matches!(
+            d.push(&data, &mut out),
+            Err(IngestError::Malformed(_))
+        ));
+        assert_eq!(
+            out,
+            [
+                Piece::Gap,
+                Piece::Gap,
+                Piece::Video {
+                    pts: 6_000,
+                    nals: lp(&[&[0x65, 2]]),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_discontinuity_inside_a_pes_packet_loses_it() {
+        let mut d = Demuxer::new(Codec::H264, None).unwrap();
+        let mut out = Vec::new();
+        let mut data = tables();
+        data.extend(pes(VIDEO_PID, &mut 0, 0, &[0, 0, 1, 0x65, 1], false));
+        // Payload with the discontinuity indicator, not a PES start.
+        let mut p = packet(VIDEO_PID, false, 9, &[7; 10]);
+        p[5] = 0x80;
+        data.extend(p);
+        data.extend(pes(VIDEO_PID, &mut 10, 3_000, &[0, 0, 1, 0x41, 1], false));
+        d.push(&data, &mut out).unwrap();
+        assert_eq!(out, [Piece::Gap]);
+    }
+
     #[test]
     fn the_pts_extends_past_the_wrap() {
         let mut d = Demuxer::new(Codec::H264, None).unwrap();
@@ -742,11 +845,17 @@ pub(super) mod tests {
         }
         let mut two_blocks = adts_frame(&[1]);
         two_blocks[6] |= 1;
-        for frames in [vec![0xff, 0xf1, 0x50], two_blocks, vec![0; 9], {
-            let mut f = adts_frame(&[1]);
-            f[4] = 0xff;
-            f
-        }] {
+        for frames in [
+            Vec::new(),
+            vec![0xff, 0xf1, 0x50],
+            two_blocks,
+            vec![0; 9],
+            {
+                let mut f = adts_frame(&[1]);
+                f[4] = 0xff;
+                f
+            },
+        ] {
             let mut aac = Demuxer::new(Codec::Aac, Some(8_000)).unwrap();
             let data = [tables(), pes(AUDIO_PID, &mut 0, 0, &frames, true)].concat();
             assert!(aac.push(&data, &mut Vec::new()).is_err());

@@ -96,15 +96,7 @@ impl TrackIngest {
             parameter_sets: Vec::new(),
             dimensions: None,
         };
-        let framer = match plan.framing {
-            Framing::ElementaryStream => Some(Framer::Frames),
-            Framing::Rtp => {
-                rtp::Depacketizer::new(plan.codec, plan.clock_rate, plan.sample_rate, plan.channels)
-                    .map(Framer::Rtp)
-            }
-            Framing::MpegTs => ts::Demuxer::new(plan.codec, plan.sample_rate).map(Framer::Ts),
-        }
-        .unwrap_or(Framer::Unserved);
+        let framer = Self::framer(&plan);
         let need_keyframe = plan.framing != Framing::ElementaryStream && plan.codec.is_video();
         Self {
             track,
@@ -114,6 +106,26 @@ impl TrackIngest {
             framer,
             need_keyframe,
         }
+    }
+
+    fn framer(plan: &TrackPlan) -> Framer {
+        match plan.framing {
+            Framing::ElementaryStream => Some(Framer::Frames),
+            Framing::Rtp => {
+                rtp::Depacketizer::new(plan.codec, plan.clock_rate, plan.sample_rate, plan.channels)
+                    .map(Framer::Rtp)
+            }
+            Framing::MpegTs => ts::Demuxer::new(plan.codec, plan.sample_rate).map(Framer::Ts),
+        }
+        .unwrap_or(Framer::Unserved)
+    }
+
+    /// Forget the stream (its writer closed): the next writer starts a
+    /// new one. The parameters stay.
+    pub fn reset(&mut self) {
+        self.framer = Self::framer(&self.plan);
+        self.need_keyframe =
+            self.plan.framing != Framing::ElementaryStream && self.plan.codec.is_video();
     }
 
     /// The parameters the track starts with.

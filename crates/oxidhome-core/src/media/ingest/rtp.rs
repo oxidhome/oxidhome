@@ -9,9 +9,11 @@
 //!
 //! A video access unit is every packet with one timestamp, ending at the
 //! marker (or at the next timestamp when a sender sets no marker). A
-//! sequence gap, a reorder, a duplicate, a new SSRC or a malformed
-//! packet loses the access unit in progress and the rest of its
-//! timestamp, and video waits for the next keyframe ([`Piece::Gap`]).
+//! sequence gap, a new SSRC or a malformed packet loses the access unit
+//! in progress and the rest of its timestamp, and video waits for the
+//! next keyframe ([`Piece::Gap`]); a late or duplicate packet is dropped
+//! as well. A malformed header changes nothing: the packet it hid shows
+//! as a gap.
 //! What is held between writes is one access unit, bounded by
 //! [`MAX_UNIT_BYTES`].
 
@@ -24,6 +26,10 @@ use crate::media::hub::Codec;
 const HEADER_LEN: usize = 12;
 /// Samples in one AAC frame (AAC-LC).
 const AAC_FRAME_SAMPLES: u64 = 1024;
+/// A packet at most this far behind the expected sequence number is
+/// late or a duplicate and dropped; further behind, the sender
+/// restarted its sequence (RFC 3550 appendix A.1's `MAX_MISORDER`).
+const MAX_MISORDER: i16 = 100;
 
 #[derive(Debug, Clone, Copy)]
 enum Payload {
@@ -107,7 +113,9 @@ impl Depacketizer {
             return Ok(());
         };
         let fresh = self.stream.is_none();
-        let pts = self.sequence(&p, out);
+        let Some(pts) = self.sequence(&p, out) else {
+            return Ok(());
+        };
         let r = match self.payload {
             Payload::H264 => self.video(false, &p, pts, fresh, out),
             Payload::H265 => self.video(true, &p, pts, fresh, out),
@@ -137,10 +145,19 @@ impl Depacketizer {
         r
     }
 
-    /// Follow the sequence and the clock: the extended timestamp of `p`.
-    fn sequence(&mut self, p: &Packet<'_>, out: &mut Vec<Piece>) -> u64 {
+    /// Follow the sequence and the clock: the extended timestamp of `p`,
+    /// `None` for a late or duplicate packet (dropped).
+    fn sequence(&mut self, p: &Packet<'_>, out: &mut Vec<Piece>) -> Option<u64> {
         let same_source = self.stream.is_some_and(|(ssrc, _)| ssrc == p.ssrc);
-        if self.stream.is_some() && self.stream != Some((p.ssrc, p.seq)) {
+        if let Some((_, expected)) = self.stream
+            && (!same_source || expected != p.seq)
+        {
+            let behind = p.seq.wrapping_sub(expected).cast_signed();
+            if same_source && (-MAX_MISORDER..0).contains(&behind) {
+                // What it belongs to was already given up.
+                self.lose(p.ts, out);
+                return None;
+            }
             self.lose(p.ts, out);
         }
         self.stream = Some((p.ssrc, p.seq.wrapping_add(1)));
@@ -151,7 +168,7 @@ impl Depacketizer {
             _ => u64::from(p.ts),
         };
         self.clock = Some((p.ts, pts));
-        pts
+        Some(pts)
     }
 
     /// Something was lost: drop the unit in progress and the rest of
@@ -269,6 +286,7 @@ impl Depacketizer {
         if self.fragment.is_some() {
             return Err(malformed("a NAL unit inside a fragmented one"));
         }
+        self.media_nal(nal[0])?;
         self.room(4 + nal.len())?;
         let len = u32::try_from(nal.len()).map_err(|_| malformed("NAL unit too long"))?;
         self.pending.extend_from_slice(&len.to_be_bytes());
@@ -276,10 +294,23 @@ impl Depacketizer {
         Ok(())
     }
 
+    /// Refuse a NAL unit type that only exists in RTP payloads (or is
+    /// reserved for them) where a media NAL unit belongs.
+    fn media_nal(&self, header: u8) -> Result<(), IngestError> {
+        let h265 = matches!(self.payload, Payload::H265);
+        match (h265, nal_type(header, h265)) {
+            (false, 1..=23) | (true, 0..=47) => Ok(()),
+            (_, ty) => Err(malformed(format!(
+                "NAL unit type {ty} can't be aggregated or fragmented"
+            ))),
+        }
+    }
+
     fn fragment_start(&mut self, nal_header: &[u8], body: &[u8]) -> Result<(), IngestError> {
         if self.fragment.is_some() {
             return Err(malformed("a fragment start inside a fragmented NAL unit"));
         }
+        self.media_nal(nal_header[0])?;
         self.room(4 + nal_header.len() + body.len())?;
         self.fragment = Some(self.pending.len());
         self.pending.extend_from_slice(&[0; 4]);
@@ -348,6 +379,9 @@ impl Depacketizer {
             }
             sizes.push(size);
         }
+        if frames.is_empty() {
+            return Err(malformed("AAC payload without frames"));
+        }
         if let [size] = sizes[..]
             && size > frames.len()
         {
@@ -382,6 +416,7 @@ impl Depacketizer {
         if self.skip == Some(p.ts) {
             return Ok(());
         }
+        self.skip = None;
         match (self.fragment, self.pending_ts) {
             (Some(s), Some((ts, _))) if ts == p.ts => {
                 if s != size {
@@ -423,11 +458,12 @@ fn aac_step(clock_rate: u32, sample_rate: u32) -> u64 {
     AAC_FRAME_SAMPLES * u64::from(clock_rate) / u64::from(sample_rate.max(1))
 }
 
-/// The header of an RTP packet; `None` for an RTCP one.
+/// The header of an RTP packet; `None` for an RTCP one (RFC 5761: the
+/// second byte is 192–223).
 fn parse(packet: &[u8]) -> Result<Option<Packet<'_>>, IngestError> {
-    if let [first, second, ..] = packet
+    if let [first, second, _, _, ..] = packet
         && first >> 6 == 2
-        && (200..=204).contains(second)
+        && (192..=223).contains(second)
     {
         return Ok(None);
     }
@@ -688,8 +724,10 @@ pub(super) mod tests {
         let mut out = Vec::new();
         d.push(&rtp(111, 1, 960, true, &[0xfc, 1, 2]), &mut out)
             .unwrap();
-        // An RTCP receiver report (8 bytes) is skipped.
+        // An RTCP receiver report (8 bytes) and feedback are skipped.
         d.push(&[0x80, 201, 0, 1, 0, 0, 0, 1], &mut out).unwrap();
+        d.push(&[0x81, 205, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2], &mut out)
+            .unwrap();
         assert_eq!(
             out,
             [Piece::Audio {
@@ -757,6 +795,8 @@ pub(super) mod tests {
                 rtp(96, 3, 2, true, &[0x41, 3]),
                 rtp(96, 2, 1, true, &[0x41, 2]),
                 rtp(96, 2, 1, true, &[0x41, 2]),
+                // Late packets don't move the sequence back: 4 is in order.
+                rtp(96, 4, 3, true, &[0x41, 4]),
             ],
         );
         assert_eq!(
@@ -769,6 +809,59 @@ pub(super) mod tests {
                 Piece::Gap,
                 Piece::Gap,
                 Piece::Gap,
+                Piece::Video {
+                    pts: 3,
+                    nals: lp(&[&[0x41, 4]]),
+                },
+            ]
+        );
+        // Far behind is a restarted sequence: a gap, then taken from
+        // there.
+        let out = push_all(
+            &mut d,
+            &[
+                rtp(96, 60_000, 9, true, &[0x41, 5]),
+                rtp(96, 60_001, 18, true, &[0x41, 6]),
+            ],
+        );
+        assert_eq!(
+            out,
+            [
+                Piece::Gap,
+                Piece::Video {
+                    pts: 18,
+                    nals: lp(&[&[0x41, 6]]),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn late_and_duplicate_audio_is_dropped() {
+        let mut d = depacketizer(Codec::PcmMulaw);
+        let out = push_all(
+            &mut d,
+            &[
+                rtp(0, 1, 0, false, &[1]),
+                rtp(0, 3, 320, false, &[3]),
+                rtp(0, 2, 160, false, &[2]),
+                rtp(0, 3, 320, false, &[3]),
+                rtp(0, 4, 480, false, &[4]),
+            ],
+        );
+        let audio = |pts, b: u8| Piece::Audio {
+            pts,
+            data: Bytes::copy_from_slice(&[b]),
+        };
+        assert_eq!(
+            out,
+            [
+                audio(0, 1),
+                Piece::Gap,
+                audio(320, 3),
+                Piece::Gap,
+                Piece::Gap,
+                audio(480, 4),
             ]
         );
     }
@@ -895,6 +988,22 @@ pub(super) mod tests {
             ),
             ("fu-a no header", Codec::H264, rtp(96, 1, 0, true, &[28])),
             (
+                "stap-a inside stap-a",
+                Codec::H264,
+                rtp(96, 1, 0, true, &[24, 0, 2, 24, 1]),
+            ),
+            (
+                "fu-a of a fu-a",
+                Codec::H264,
+                rtp(96, 1, 0, false, &[28, 0x80 | 0x1c, 1]),
+            ),
+            (
+                "ap inside ap",
+                Codec::H265,
+                rtp(96, 1, 0, true, &[0x60, 1, 0, 2, 0x60, 1]),
+            ),
+            ("truncated rtcp", Codec::H264, vec![0x80, 200]),
+            (
                 "fu-a start and end",
                 Codec::H264,
                 rtp(96, 1, 0, true, &[28, 0xc5, 1]),
@@ -931,6 +1040,11 @@ pub(super) mod tests {
                 "aac sizes short of the payload",
                 Codec::Aac,
                 rtp(97, 1, 0, true, &[0, 32, 0, 8, 0, 8, 1, 2, 3]),
+            ),
+            (
+                "aac without frames",
+                Codec::Aac,
+                rtp(97, 1, 0, false, &[0, 16, 0, 8]),
             ),
             (
                 "aac fragment cut by the marker",

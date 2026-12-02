@@ -1119,6 +1119,13 @@ mod tests {
         let b = consumer.try_recv().unwrap();
         assert_eq!((b.track, b.pts, b.data.len()), (1, 80, 160));
         assert!(consumer.try_recv().is_none());
+        // A new writer starts a new stream: its sequence starts afresh.
+        st.close(again(&video)).await;
+        let video = st.pipe(again(&handle), 0).await.unwrap();
+        st.write(again(&video), rtp(96, 1, 18_000, true, &[0x65, 0x88]))
+            .await
+            .unwrap();
+        assert_eq!(consumer.try_recv().unwrap().pts, 18_000);
 
         let ts = PipeTrack {
             format: PipeFormat::MpegTs,

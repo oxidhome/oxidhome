@@ -876,18 +876,19 @@ interface media {
     /// and AAC (RFC 3640 `AAC-hbr`, not interleaved). The payload type
     /// is not checked: a pipe carries one track. RTCP packets on the
     /// pipe (RFC 5761) are skipped. A video access unit is the packets
-    /// of one timestamp, ended by the marker bit. A sequence gap,
-    /// reorder or duplicate, or a malformed packet, drops the unit in
-    /// progress and video resumes at the next keyframe; the host
-    /// doesn't reorder.
+    /// of one timestamp, ended by the marker bit. A sequence gap or a
+    /// malformed packet drops the unit in progress and video resumes at
+    /// the next keyframe; late and duplicate packets are dropped too
+    /// (the host doesn't reorder). A new writer starts a new stream.
     rtp,
     /// MPEG transport stream: whole 188-byte packets, any number per
     /// `write`. The track is the first elementary stream of its codec
     /// that the first program's map lists: H.264, H.265 or AAC (ADTS).
     /// PAT and PMT sections must each fit in one packet. A continuity
-    /// gap or a malformed packet drops the PES packet in progress (the
-    /// rest of the write is still read, and the write answers
-    /// `invalid-argument`); video resumes at the next keyframe.
+    /// gap or a malformed packet drops the PES packet in progress, and
+    /// video resumes at the next keyframe. For a malformed packet the
+    /// rest of the write is still read and the write answers
+    /// `invalid-argument`.
     mpeg-ts,
     /// One frame per `pipe-writer.write-frame` call, with its timestamp:
     /// an H.264/H.265 access unit in Annex B, a JPEG for `mjpeg`, or raw
