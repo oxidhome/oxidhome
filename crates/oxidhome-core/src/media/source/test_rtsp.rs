@@ -37,7 +37,7 @@ pub(crate) enum Mode {
     /// Answer `DESCRIBE` with a body of this many bytes.
     Oversized(usize),
     /// Ask for basic auth, then answer with the request (and the
-    /// credentials it carries, decoded) as a broken SDP.
+    /// credentials it carries, decoded) as a reason phrase.
     Echo,
     /// Serve the clip as a live555 version with the TCP teardown bug,
     /// naming this `Content-Base`.
@@ -232,13 +232,14 @@ async fn serve(mut stream: TcpStream, mode: Mode, log: Arc<Mutex<Vec<String>>>) 
                     let decoded = base64::engine::general_purpose::STANDARD
                         .decode(token)
                         .unwrap_or_default();
-                    let body = format!("x={head} {}", String::from_utf8_lossy(&decoded));
-                    reply(
-                        &cseq,
-                        "200 OK",
-                        "Content-Type: application/sdp\r\n",
-                        body.as_bytes(),
-                    )
+                    // In the reason phrase of an unrelated answer: the
+                    // first line of retina's error.
+                    let echo = format!(
+                        "200 {} {}",
+                        head.replace("\r\n", " "),
+                        String::from_utf8_lossy(&decoded)
+                    );
+                    reply("999", &echo, "", b"")
                 }
             },
             ("DESCRIBE", Mode::Digest { user, password })

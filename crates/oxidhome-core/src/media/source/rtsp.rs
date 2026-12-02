@@ -88,7 +88,7 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<std::convert::Infal
             .map_err(|_| stalled())?;
         let packet = match item {
             None => return Err("rtsp: the server ended the session".into()),
-            Some(Err(e)) => return Err(format!("rtsp: {e}")),
+            Some(Err(e)) => return Err(format!("rtsp: {}", summary(&e))),
             Some(Ok(PacketItem::Rtp(packet))) => packet,
             Some(Ok(_)) => continue,
         };
@@ -166,7 +166,7 @@ async fn play(
             .teardown(teardown)
             .max_message_size(MAX_MESSAGE_BYTES)
     };
-    let text = |e: retina::Error| e.to_string();
+    let text = |e: retina::Error| summary(&e);
     let mut session = Session::describe(url.clone(), options(TeardownPolicy::Auto))
         .await
         .map_err(text)?;
@@ -212,6 +212,14 @@ async fn play(
         .await
         .map_err(text)?;
     Ok((session, tracks))
+}
+
+/// The first line of `e`: what went wrong. retina puts the raw message,
+/// SDP or a hex dump of the bytes (which may echo credentials, split
+/// across rows) on the lines after it.
+fn summary(e: &retina::Error) -> String {
+    let text = e.to_string();
+    text.lines().next().unwrap_or_default().to_owned()
 }
 
 /// The streams to set up: the first video and the first audio stream the

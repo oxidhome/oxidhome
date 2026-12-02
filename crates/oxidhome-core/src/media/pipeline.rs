@@ -519,10 +519,16 @@ impl MediaState {
         clock: Clock,
     ) -> Result<(), StartError> {
         // A restart keeps its place under the ceilings, and waits out the
-        // sessions its source left.
+        // sessions its source left: once the old task is gone, they are
+        // all in the group.
+        let mut previous_task = None;
         let permit = if let Some(mut previous) = self.running.remove(device) {
             if let (Some(new), Some(old)) = (&mut source, &previous.pipeline.source) {
                 new.inherit(old);
+                previous_task = previous.task.take();
+                if let Some(task) = &previous_task {
+                    task.abort();
+                }
             }
             previous.permit.take()
         } else {
@@ -583,6 +589,7 @@ impl MediaState {
                 Arc::clone(&pipeline),
                 Arc::clone(&self.calls),
                 clock,
+                previous_task,
             ))
         } else {
             tell(&pipeline, &self.calls, true);
@@ -628,14 +635,23 @@ fn tell(pipeline: &Pipeline, calls: &MediaCalls, active: bool) {
 
 /// The task of an `on-demand` pipeline or one with a network source,
 /// under `catch_unwind`.
+/// `previous` is the (aborted) task of the pipeline this one replaces:
+/// it runs once that one is gone.
 fn spawn_task(
     pipeline: Arc<Pipeline>,
     calls: Arc<MediaCalls>,
     clock: Clock,
+    previous: Option<tokio::task::JoinHandle<()>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut done = pipeline.done.subscribe();
-        let run = AssertUnwindSafe(drive(&pipeline, &calls, &clock)).catch_unwind();
+        let run = AssertUnwindSafe(async {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            drive(&pipeline, &calls, &clock).await;
+        })
+        .catch_unwind();
         tokio::select! {
             r = run => if r.is_err() {
                 pipeline.fail("the pipeline task panicked");

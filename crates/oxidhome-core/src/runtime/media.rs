@@ -1364,6 +1364,20 @@ mod tests {
             .await
             .unwrap();
         until_status(&media, &cam, |s| matches!(s, PipelineStatus::Running)).await;
+        // Another restart tears the playing session down before it
+        // describes again.
+        let before = server.requests().len();
+        st.update(again(&handle), rtsp("password", ActivationPolicy::Always))
+            .await
+            .unwrap();
+        until_status(&media, &cam, |s| matches!(s, PipelineStatus::Running)).await;
+        let methods: Vec<String> = server.requests()[before..]
+            .iter()
+            .map(|r| r.split_whitespace().next().unwrap().to_owned())
+            .collect();
+        let teardown = methods.iter().position(|m| m == "TEARDOWN");
+        let describe = methods.iter().position(|m| m == "DESCRIBE");
+        assert!(teardown.is_some() && teardown < describe, "{methods:?}");
 
         let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         assert!(logs.contains("media pipeline failed"), "{logs}");
