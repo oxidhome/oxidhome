@@ -1411,4 +1411,66 @@ mod tests {
             assert!(!text.contains("wrong-Passw0rd"));
         }
     }
+
+    #[tokio::test]
+    async fn mjpeg_pipelines_pin_the_device_and_fail_alone() {
+        use crate::media::source::test_http::{Reply, Server, jpeg, mjpeg_head, part, self_signed};
+        use crate::state::tls_pins::PinKey;
+        let server = Server::start_tls(&self_signed(), |request| {
+            if request.starts_with("GET /gone ") {
+                return Reply::open(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec(),
+                );
+            }
+            let mut body = mjpeg_head("b");
+            body.extend(part("b", &jpeg(1), true));
+            Reply::open(body)
+        })
+        .await;
+        let media = Arc::new(MediaRegistry::new());
+        let port = server.addr.port();
+        let mut st = networked(
+            "inst-a",
+            &Arc::new(DeviceRegistry::new()),
+            &media,
+            oxidhome_manifest::InstanceConfig::new(),
+            &[format!("https://127.0.0.1:{port}")],
+        );
+        let cam = device(&mut st, "cam", CapabilitySpec::VideoStream).await;
+        let mjpeg = |path: &str| MediaPipeline {
+            source: MediaSource::Https(NetworkEndpoint {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                path: path.into(),
+                credential: None,
+            }),
+            steps: vec![PipelineStep::Demux(ContainerFormat::MultipartJpeg)],
+            sinks: Vec::new(),
+            activation: ActivationPolicy::Always,
+            snapshot: None,
+        };
+        let handle = st
+            .start_pipeline(cam.clone(), mjpeg("/video"))
+            .await
+            .unwrap();
+        let mut consumer = media.subscribe(&cam).unwrap();
+        let unit = consumer.recv().await.unwrap();
+        assert_eq!(&unit.data[..], &jpeg(1)[..]);
+        until_status(&media, &cam, |s| matches!(s, PipelineStatus::Running)).await;
+        // The certificate is pinned under the device id.
+        let key = PinKey::keyed("inst-a", &cam).unwrap();
+        assert!(
+            st.tls_client()
+                .pins()
+                .pinned(&key, &st.installation_uuid)
+                .is_some()
+        );
+        // A failing source fails its pipeline only.
+        st.update(again(&handle), mjpeg("/gone")).await.unwrap();
+        let status = until_status(&media, &cam, |s| matches!(s, PipelineStatus::Failed(_))).await;
+        let PipelineStatus::Failed(why) = status else {
+            unreachable!()
+        };
+        assert!(why.contains("404"), "{why}");
+    }
 }

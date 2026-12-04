@@ -194,9 +194,15 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<Infallible, String>
 async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange, String), String> {
     let endpoint = &source.plan.endpoint;
     let tls = source.plan.scheme == Scheme::Https;
+    // An IP literal as the URL parser writes it, so a redirect back to
+    // it is the same origin.
+    let host = endpoint
+        .host
+        .parse::<std::net::IpAddr>()
+        .map_or_else(|_| endpoint.host.clone(), |ip| ip.to_string());
     let home = Target {
         tls,
-        host: endpoint.host.clone(),
+        host,
         port: endpoint.port.unwrap_or(if tls { 443 } else { 80 }),
         path: endpoint.path.clone(),
     };
@@ -381,7 +387,9 @@ fn boundary(headers: &HeaderMap) -> Result<String, String> {
     let valid = !boundary.is_empty()
         && boundary.len() <= MAX_BOUNDARY_LEN
         && !boundary.ends_with(' ')
-        && boundary.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+        && boundary
+            .bytes()
+            .all(|b| (b.is_ascii_graphic() && b != b'"') || b == b' ');
     if !valid {
         return Err("the response's multipart boundary is malformed".into());
     }
@@ -499,17 +507,21 @@ impl Parts {
             return Ok(false);
         };
         let line = at + self.delimiter.len();
-        let Some(end) = self.buf[line..].iter().position(|&b| b == b'\n') else {
-            if self.buf.len() - line > MAX_BOUNDARY_PADDING {
-                return Err("a malformed multipart boundary line".into());
-            }
+        let end = self.buf[line..].iter().position(|&b| b == b'\n');
+        if end.unwrap_or(self.buf.len() - line) > MAX_BOUNDARY_PADDING {
+            return Err("a malformed multipart boundary line".into());
+        }
+        let Some(end) = end else {
+            // Found again from here once the line end comes.
+            self.from = at;
             return Ok(false);
         };
         let rest = &self.buf[line..line + end];
         if rest.starts_with(b"--") {
             return Err("the server closed the multipart stream".into());
         }
-        if !rest.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+        let rest = rest.strip_suffix(b"\r").unwrap_or(rest);
+        if !rest.iter().all(|b| matches!(b, b' ' | b'\t')) {
             return Err("a malformed multipart boundary line".into());
         }
         self.buf.advance(line + end + 1);
@@ -548,11 +560,15 @@ impl Parts {
             return Err("a malformed part header".into());
         }
         if name.eq_ignore_ascii_case(b"content-length") {
-            let length = std::str::from_utf8(value)
-                .ok()
-                .map(str::trim)
-                .and_then(|v| v.parse::<usize>().ok())
-                .ok_or_else(|| "a malformed part Content-Length".to_owned())?;
+            let malformed = || "a malformed part Content-Length".to_owned();
+            let value = std::str::from_utf8(value).map_err(|_| malformed())?.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(malformed());
+            }
+            let length = value.parse::<usize>().map_err(|_| malformed())?;
+            if matches!(self.state, State::Head { length: Some(seen) } if seen != length) {
+                return Err("a part names two lengths".into());
+            }
             if length > MAX_PART_BYTES {
                 return Err(format!("a part is over {MAX_PART_BYTES} bytes"));
             }
@@ -926,6 +942,20 @@ mod tests {
             assert!(!text.contains(PASSWORD), "{text}");
             assert!(!text.contains(&token), "{text}");
         }
+        // A redirect within the origin keeps them.
+        let home = Server::start(|request| {
+            if request.starts_with("GET /live ") {
+                Reply::open(stream(1, true))
+            } else {
+                Reply::redirect("/live")
+            }
+        })
+        .await;
+        let mut kept = loopback(&home);
+        kept.plan.endpoint.credential = echoed.plan.endpoint.credential.clone();
+        take(&kept, 1).await.unwrap();
+        assert!(home.requests()[1].starts_with("GET /live "));
+        assert!(home.requests()[1].contains(&format!("authorization: Basic {token}")));
         // A redirect to another origin (another port) drops them.
         let target = Server::start(|_| Reply::open(stream(1, true))).await;
         let to = format!("http://127.0.0.1:{}/", target.addr.port());
@@ -1013,6 +1043,24 @@ mod tests {
                 ]
                 .concat(),
                 "malformed part Content-Length",
+            ),
+            (
+                [mjpeg_head(B), format!("--{B}\r\nContent-Length: +8\r\n\r\n").into_bytes()]
+                    .concat(),
+                "malformed part Content-Length",
+            ),
+            (
+                [
+                    mjpeg_head(B),
+                    format!("--{B}\r\nContent-Length: 8\r\nContent-Length: 9\r\n\r\n")
+                        .into_bytes(),
+                ]
+                .concat(),
+                "names two lengths",
+            ),
+            (
+                [mjpeg_head(B), format!("--{B}{}\r\n", " ".repeat(300)).into_bytes()].concat(),
+                "malformed multipart boundary line",
             ),
             (
                 [

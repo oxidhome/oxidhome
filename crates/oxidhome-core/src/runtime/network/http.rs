@@ -120,7 +120,7 @@ const MAX_AUTHORITY_LEN: usize = 512;
 const MAX_PATH_LEN: usize = 8 * 1024;
 /// Largest response head (headers, counting each name per value) the
 /// host keeps; also hyper's read-buffer cap.
-pub(crate) const MAX_RESPONSE_HEAD: usize = 64 * 1024;
+const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Most bytes one `fields` map may hold (upstream's default is 128 KiB).
 /// The SDK copies it as `streaming::http::MAX_HEADER_BYTES`; a unit test
 /// keeps the two equal.
