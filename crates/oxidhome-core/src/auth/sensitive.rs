@@ -13,7 +13,9 @@
 //! durably, and the command doesn't run if it can't be written. Byte
 //! releases inside reads (camera `bytes-val` in state, events and
 //! command results) are recorded once per response or stream
-//! (`api::bytes::BytesGate`), best-effort.
+//! (`api::bytes::BytesGate`), best-effort. A camera stream (MSE) writes
+//! one row when it starts and [`record_stream_end`] one when it stops,
+//! with its duration.
 
 use super::authorize::{Action, Decision, Reason};
 use super::invocation::InvocationContext;
@@ -85,6 +87,58 @@ pub fn record(
     } else {
         audit.record_completed(&entry)
     }
+}
+
+/// Write the closing `warn` row of a camera stream that [`record`]
+/// opened: same path and `call_id`, with `execution_outcome` saying how
+/// long it ran and why it ended (`ended after 12034 ms: client closed`).
+///
+/// # Errors
+///
+/// The audit write failed.
+pub fn record_stream_end(
+    audit: &AuditLog,
+    ctx: &InvocationContext,
+    target: &str,
+    duration: std::time::Duration,
+    why: &str,
+) -> Result<u64, AuditLogError> {
+    let root = ctx.root();
+    let ms = duration.as_millis();
+    tracing::warn!(
+        target: "auth.sensitive",
+        token_id = root.audit_token_id(),
+        call_id = ctx.call_id(),
+        target = super::invocation::audit_cap(target),
+        duration_ms = u64::try_from(ms).unwrap_or(u64::MAX),
+        why,
+        "camera stream ended",
+    );
+    audit.record_completed(&AuditEntry {
+        id: 0,
+        intent_ms: 0,
+        finalized_ms: None,
+        token_id: root.audit_token_id().to_owned(),
+        actor_kind: root.kind().as_str().to_owned(),
+        method: AUDIT_METHOD_AUTHZ.to_owned(),
+        path: format!(
+            "authz.{}:{}",
+            Action::BlobRead.as_str(),
+            super::invocation::audit_cap(target)
+        ),
+        status: 200,
+        decision: "allow".to_owned(),
+        required_scope: None,
+        execution_outcome: Some(format!("ended after {ms} ms: {why}")),
+        domain_error: None,
+        credential_fp: None,
+        call_id: Some(ctx.call_id().to_owned()),
+        invocation: Some(ctx.audit_json()),
+        command_id: None,
+        command_outcome: None,
+        level: Some(AUDIT_LEVEL_WARN.to_owned()),
+        caused_by: None,
+    })
 }
 
 #[cfg(test)]

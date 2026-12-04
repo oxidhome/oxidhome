@@ -30,7 +30,7 @@ use crate::clock::Clock;
 use crate::host_impl::streaming_plugin::oxidhome::plugin::media as wit;
 use crate::rate_bucket::Bucket;
 
-use super::hub::{AccessUnit, Consumer, Hub, SubscribeError};
+use super::hub::{AccessUnit, CodecParams, Consumer, Hub, SubscribeError};
 use super::ingest::{IngestError, TrackIngest};
 use super::source::NetworkSource;
 use super::validate::Plan;
@@ -64,6 +64,9 @@ pub struct PipelineView {
     /// What the plugin asked for.
     pub description: wit::MediaPipeline,
     pub status: wit::PipelineStatus,
+    /// Its tracks, as far as they are known (a network source learns
+    /// them when it connects).
+    pub params: Vec<CodecParams>,
 }
 
 /// Engine-wide: the host ceiling, and the running pipelines by device
@@ -115,6 +118,7 @@ impl MediaRegistry {
         self.get(device).map(|p| PipelineView {
             description: p.description.clone(),
             status: p.status(),
+            params: p.hub.params(),
         })
     }
 

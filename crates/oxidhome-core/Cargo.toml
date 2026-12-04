@@ -261,6 +261,8 @@ retina.workspace = true
 url.workspace = true
 # Phase 9.2: auth challenges of `http`/`https` sources (`media::source::mjpeg`).
 http-auth.workspace = true
+# Phase 9.3: fMP4 for MSE delivery (`media::fmp4`).
+mp4-atom.workspace = true
 
 [build-dependencies]
 # `build.rs` parses `wit/` and encodes the `oxidhome:plugin` package

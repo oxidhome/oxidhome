@@ -115,6 +115,9 @@ pub struct TokenStore {
     /// that bump without a fresh row in hand
     /// ([`Self::touch_last_used`]).
     last_written: Mutex<HashMap<String, i64>>,
+    /// Bumped when a token is revoked or a role changes: long-lived
+    /// streams re-authorize on it ([`Self::policy_changes`]).
+    policy: tokio::sync::watch::Sender<u64>,
 }
 
 impl TokenStore {
@@ -123,7 +126,21 @@ impl TokenStore {
         Self {
             db,
             last_written: Mutex::new(HashMap::new()),
+            policy: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Changes when a token is revoked or a role is updated or
+    /// deleted, so a long-lived stream can re-authorize right away
+    /// instead of at its next periodic check.
+    #[must_use]
+    pub fn policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.policy.subscribe()
+    }
+
+    /// Tell [`Self::policy_changes`] watchers to re-authorize.
+    pub(super) fn policy_changed(&self) {
+        self.policy.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Mint a fresh token with `label` holding `roles`, checked like
@@ -334,6 +351,9 @@ impl TokenStore {
             )?;
             Ok(n > 0)
         })?;
+        if changed {
+            self.policy_changed();
+        }
         Ok(changed)
     }
 
@@ -420,7 +440,7 @@ impl TokenStore {
         let row = PendingRow::new(issued, label, &[] as &[&str], true)?;
         let revoke_ids = revoke_ids.to_vec();
         let now = row.created_ms;
-        self.durable_write(move |conn| -> Result<Vec<String>, TokenError> {
+        let revoked = self.durable_write(move |conn| -> Result<Vec<String>, TokenError> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut revoked = Vec::with_capacity(revoke_ids.len());
             for id in revoke_ids {
@@ -455,7 +475,11 @@ impl TokenStore {
             row.insert(&tx)?;
             tx.commit()?;
             Ok(revoked)
-        })
+        })?;
+        if !revoked.is_empty() {
+            self.policy_changed();
+        }
+        Ok(revoked)
     }
 
     /// Insert a plain (never owner) token produced by

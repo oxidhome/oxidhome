@@ -88,6 +88,8 @@ pub(crate) const MAX_TICKET_LEN: usize = 512;
 pub(crate) struct DecodedTicket {
     pub plugin_id: String,
     pub installation_uuid: String,
+    /// When the ticket expires, ms since the Unix epoch.
+    pub expiry_ms: u64,
 }
 
 /// C6: outcome of [`verify`]. The frame handler maps `Bad`
@@ -199,7 +201,93 @@ pub(crate) fn verify(
     Ok(DecodedTicket {
         plugin_id: plugin_id.to_string(),
         installation_uuid: installation_uuid.to_string(),
+        expiry_ms,
     })
+}
+
+// ── Stream tickets (Phase 9.3) ──────────────────────────────────
+//
+// A browser can't set `Authorization` on a WebSocket upgrade either,
+// so `GET /api/v1/devices/{id}/stream/mse` takes the same ticket in
+// `?tk=`, minted by the bearer-gated `POST .../stream/session`. Same
+// format and MAC, with two fields bound instead of the plugin's:
+// `<expiry_ms>~<token_id>~<device_id>~<hmac_hex>`. The MAC is keyed by
+// a key derived from the secret for streams, so a plugin-UI ticket
+// never verifies as a stream ticket or the other way round. The token
+// id is what the stream re-authorizes against while it runs. A stream
+// ticket opens one stream: [`SpentTickets`] refuses it the second time.
+
+/// Decoded, MAC-verified, unexpired stream ticket claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamTicket {
+    /// The token that minted it.
+    pub token_id: String,
+    /// The device whose stream it opens.
+    pub device: String,
+    /// When it expires, ms since the Unix epoch.
+    pub expiry_ms: u64,
+}
+
+fn stream_key(secret: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(secret, b"oxidhome stream ticket")
+}
+
+/// Mint a stream ticket for `token_id` to open `device`'s stream.
+pub(crate) fn issue_stream(
+    secret: &[u8; 32],
+    token_id: &str,
+    device: &str,
+    now: SystemTime,
+) -> String {
+    issue(&stream_key(secret), token_id, device, now)
+}
+
+/// Verify a stream ticket. The caller checks the device against the
+/// URL and spends the ticket.
+pub(crate) fn verify_stream(
+    secret: &[u8; 32],
+    raw: &str,
+    now: SystemTime,
+) -> Result<StreamTicket, TicketError> {
+    let t = verify(&stream_key(secret), raw, now)?;
+    Ok(StreamTicket {
+        token_id: t.plugin_id,
+        device: t.installation_uuid,
+        expiry_ms: t.expiry_ms,
+    })
+}
+
+/// Most unexpired stream tickets remembered as spent. Minting takes a
+/// bearer, so only authenticated callers fill it; when full, new
+/// tickets are refused until old ones expire (fail closed).
+pub(crate) const MAX_SPENT_TICKETS: usize = 4096;
+
+/// Stream tickets already used, until they expire.
+#[derive(Debug, Default)]
+pub(crate) struct SpentTickets {
+    spent: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+impl SpentTickets {
+    /// Mark `raw` (expiring at `expiry_ms`) spent. `false` when it
+    /// was spent before, or the ledger is full.
+    pub(crate) fn spend(&self, raw: &str, expiry_ms: u64, now: SystemTime) -> bool {
+        let now_ms = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        let mut spent = self
+            .spent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        spent.retain(|_, expiry| *expiry > now_ms);
+        if spent.contains_key(raw) || spent.len() >= MAX_SPENT_TICKETS {
+            return false;
+        }
+        spent.insert(raw.to_owned(), expiry_ms);
+        true
+    }
 }
 
 /// HMAC-SHA256 — hand-rolled on top of the existing `sha2`
@@ -250,6 +338,44 @@ mod tests {
         let decoded = verify(&secret(), &t, now).expect("fresh ticket verifies");
         assert_eq!(decoded.plugin_id, "com.example.foo");
         assert_eq!(decoded.installation_uuid, "inst-uuid-1");
+    }
+
+    #[test]
+    fn stream_tickets_are_their_own_kind_and_spent_once() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t = issue_stream(&secret(), "tok-1", "cam~1", now);
+        let decoded = verify_stream(&secret(), &t, now).expect("verifies");
+        assert_eq!(
+            (decoded.token_id.as_str(), decoded.device.as_str()),
+            ("tok-1", "cam~1")
+        );
+        // A plugin-UI ticket isn't a stream ticket, nor the reverse.
+        assert_eq!(verify(&secret(), &t, now), Err(TicketError::Bad));
+        let ui = issue(&secret(), "tok-1", "cam", now);
+        assert_eq!(verify_stream(&secret(), &ui, now), Err(TicketError::Bad));
+        let later = now + TICKET_TTL;
+        assert_eq!(
+            verify_stream(&secret(), &t, later),
+            Err(TicketError::Expired)
+        );
+
+        let spent = SpentTickets::default();
+        assert!(spent.spend(&t, decoded.expiry_ms, now));
+        assert!(!spent.spend(&t, decoded.expiry_ms, now));
+        // Forgotten once expired (and refused by `verify` by then).
+        assert!(spent.spend(&t, decoded.expiry_ms, later + TICKET_TTL));
+    }
+
+    #[test]
+    fn spent_ledger_is_bounded() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let expiry = 1_700_000_000_000 + 60_000;
+        let spent = SpentTickets::default();
+        for i in 0..MAX_SPENT_TICKETS {
+            assert!(spent.spend(&i.to_string(), expiry, now));
+        }
+        assert!(!spent.spend("one more", expiry, now));
+        assert!(spent.spend("one more", expiry + 1, now + Duration::from_secs(61)));
     }
 
     #[test]
