@@ -669,7 +669,8 @@ impl H265Sps {
             .constraints
             .iter()
             .rposition(|b| *b != 0)
-            .map_or(0, |i| i + 1);
+            // At least one byte (`.0`): stricter parsers need it.
+            .map_or(1, |i| i + 1);
         for b in &self.constraints[..used] {
             let _ = write!(s, ".{b:x}");
         }
@@ -1064,6 +1065,17 @@ mod tests {
             ..audio(Codec::Aac, 16_000)
         };
         assert_eq!(default_duration(&ts), 5760);
+    }
+
+    #[test]
+    fn h265_codec_string_keeps_one_constraint_byte() {
+        let mut info = h265_sps(H265_SPS).unwrap();
+        info.constraints = [0; 6];
+        assert!(
+            info.codec_string().ends_with(".0"),
+            "{}",
+            info.codec_string()
+        );
     }
 
     #[test]

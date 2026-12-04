@@ -149,8 +149,10 @@ fn refusal(view: &PipelineView) -> Option<String> {
     if let Some(c) = codec {
         return Some(MuxError::UnsupportedVideo(c).to_string());
     }
-    let playable = |c: Codec| matches!(c, Codec::H264 | Codec::H265 | Codec::Aac | Codec::Opus);
-    (!view.params.is_empty() && !view.params.iter().any(|p| playable(p.codec)))
+    // No track the muxer would take (G.711 only, audio it can't
+    // describe). Video still waiting for its parameter sets isn't
+    // refused.
+    (!view.params.is_empty() && matches!(Muxer::new(&view.params), Err(MuxError::NoTracks)))
         .then(|| MuxError::NoTracks.to_string())
 }
 
@@ -1016,6 +1018,47 @@ mod tests {
         let description = MediaPipeline {
             source: MediaSource::PluginPipe(PluginPipeConfig {
                 tracks: vec![track(MediaCodec::Audio(AudioCodec::PcmAlaw))],
+            }),
+            steps: Vec::new(),
+            sinks: Vec::new(),
+            activation: ActivationPolicy::Always,
+            snapshot: None,
+        };
+        let plan = validate_pipeline(&description).unwrap();
+        media
+            .start("cam", description, plan, None, Clock::system())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = super::super::build_router(engine.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let member = engine.auth_tokens().create("t", &["member"]).unwrap();
+        assert_eq!(
+            post(
+                addr,
+                "/api/v1/devices/cam/stream/session",
+                &member.plaintext
+            )
+            .await
+            .0,
+            415
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_the_muxer_cant_describe_is_refused_before_the_upgrade() {
+        let engine = Engine::new().expect("engine");
+        let mut media = MediaState::new(engine.media(), Arc::new(tokio::sync::Notify::new()));
+        let description = MediaPipeline {
+            source: MediaSource::PluginPipe(PluginPipeConfig {
+                tracks: vec![PipeTrack {
+                    // No AAC channel configuration for 7.
+                    format: PipeFormat::Rtp,
+                    clock_rate: Some(16_000),
+                    sample_rate: Some(16_000),
+                    channels: Some(7),
+                    ..track(MediaCodec::Audio(AudioCodec::Aac))
+                }],
             }),
             steps: Vec::new(),
             sinks: Vec::new(),
