@@ -20,6 +20,7 @@ mod bootstrap;
 pub(crate) mod bytes;
 mod connect_rpc;
 pub mod mcp;
+mod media_stream;
 pub mod network_admin;
 pub mod offline;
 pub(crate) mod server;

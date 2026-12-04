@@ -44,4 +44,5 @@ code sees it:
   media pipeline's parsing and task under `catch_unwind`: a panic fails that pipeline only. The same profile strips
   symbols and uses thin LTO with one codegen unit. On aarch64 macOS the release `oxidhome-core` binary went from
   52.1 MB (37.3 MB stripped) with the default profile to 30.9 MB with the new one, 31.1 MB once Phase 9.1's
-  media core landed, and 32.2 MB with Phase 9.2's RTSP sources (retina).
+  media core landed, 32.2 MB with Phase 9.2's RTSP sources (retina), and 32.8 MB with Phase 9.3's fMP4/MSE
+  delivery (`mp4-atom`, +0.45 MB).

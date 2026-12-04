@@ -20,6 +20,7 @@
 //! `talkback-reader`) and `host-media` are implemented in
 //! `runtime::media`.
 
+pub(crate) mod fmp4;
 pub mod hub;
 pub(crate) mod ingest;
 pub mod pipeline;

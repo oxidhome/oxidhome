@@ -215,7 +215,7 @@ impl TokenStore {
         let name = name.to_owned();
         let definition = definition.to_vec();
         let now = now_ms();
-        self.durable_write(
+        let updated = self.durable_write(
             move |conn| -> Result<Result<(RoleRecord, Vec<String>), RoleError>, super::TokenError> {
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -232,7 +232,11 @@ impl TokenStore {
                 tx.commit()?;
                 Ok(Ok((role, tokens)))
             },
-        )?
+        )?;
+        if updated.is_ok() {
+            self.policy_changed();
+        }
+        updated
     }
 
     /// Delete the role named `name`. Refused while live tokens hold it.

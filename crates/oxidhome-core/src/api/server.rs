@@ -154,7 +154,27 @@ pub fn build_router(engine: Engine) -> Router {
             "/api/v1/plugins/{plugin_id}/ui-session",
             post(post_plugin_ui_session),
         )
+        // Phase 9.3: mints the ticket a browser opens the MSE stream
+        // with. Gated like the stream (`blob.read` + `camera`).
+        .route(
+            "/api/v1/devices/{device_id}/stream/session",
+            post(super::media_stream::post_stream_session),
+        )
         .layer(from_fn_with_state(auth_state.clone(), require_token));
+
+    // Phase 9.3: the MSE stream takes a bearer (through
+    // `require_token`, as above) or, from a browser, which can't set
+    // headers on a WebSocket upgrade, a one-stream ticket in `?tk=`
+    // that the handler verifies (`media_stream::bearer_or_ticket`).
+    let stream: Router<ApiState> = Router::new()
+        .route(
+            "/api/v1/devices/{device_id}/stream/mse",
+            get(super::media_stream::get_stream_mse),
+        )
+        .layer(from_fn_with_state(
+            auth_state.clone(),
+            super::media_stream::bearer_or_ticket,
+        ));
 
     // `/readyz` mounts **outside** the authenticated router (PR-#83
     // review, F2). The pre-fix shape short-circuited a
@@ -197,8 +217,12 @@ pub fn build_router(engine: Engine) -> Router {
     public
         .merge(authenticated)
         .merge(ticket_gated)
+        .merge(stream)
         .fallback_service(connect_service)
-        .with_state(ApiState { engine })
+        .with_state(ApiState {
+            engine,
+            spent_tickets: Arc::default(),
+        })
         .merge(mcp)
 }
 
@@ -358,8 +382,10 @@ pub async fn serve(engine: Engine, listener: TcpListener) -> anyhow::Result<()> 
 /// reaches its `engine.devices()` / `instances()` / etc. through.
 /// Clone is cheap (Engine is `Arc`-backed internally).
 #[derive(Clone)]
-struct ApiState {
-    engine: Engine,
+pub(super) struct ApiState {
+    pub(super) engine: Engine,
+    /// Stream tickets already used (Phase 9.3: one stream each).
+    pub(super) spent_tickets: Arc<ui_ticket::SpentTickets>,
 }
 
 // ── Handlers ─────────────────────────────────────────────────────
@@ -3003,7 +3029,7 @@ impl IntoResponse for PluginUiError {
 /// which are all unreserved, but defence-in-depth: a future
 /// relaxation shouldn't let a `plugin_id` smuggle URL syntax
 /// (`?`, `#`, `/`, `..`) into the wrapper page's iframe src.
-fn percent_encode_path_segment(input: &str) -> String {
+pub(super) fn percent_encode_path_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         if is_url_unreserved(b) {
@@ -3021,7 +3047,7 @@ fn percent_encode_path_segment(input: &str) -> String {
 /// `percent_encode_path_segment` — the ticket format uses
 /// `~` (unreserved) and hex digits, but we don't want to
 /// bake that assumption into the wrapper page's HTML.
-fn percent_encode_query_value(input: &str) -> String {
+pub(super) fn percent_encode_query_value(input: &str) -> String {
     percent_encode_path_segment(input)
 }
 
