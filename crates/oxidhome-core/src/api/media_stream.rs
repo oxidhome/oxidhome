@@ -61,7 +61,7 @@ use crate::media::{Codec, Consumer, MediaError, PipelineView, SubscribeError};
 use crate::state::{AuditLog, DeviceRegistry, TokenStore};
 
 /// How often a running stream re-authorizes its caller.
-pub(crate) const RECHECK: Duration = Duration::from_mins(1);
+const RECHECK: Duration = Duration::from_mins(1);
 /// Longest a frame may take to go out before the stream is ended.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest the close frame may take to go out.
