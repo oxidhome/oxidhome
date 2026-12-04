@@ -42,6 +42,16 @@ impl Reply {
         )
     }
 
+    /// A `401` with one `WWW-Authenticate` per challenge.
+    pub(crate) fn challenge(challenges: &[&str]) -> Self {
+        let mut head = b"HTTP/1.1 401 Unauthorized\r\n".to_vec();
+        for c in challenges {
+            head.extend(format!("www-authenticate: {c}\r\n").into_bytes());
+        }
+        head.extend(b"content-length: 0\r\n\r\n");
+        Self::open(head)
+    }
+
     /// Then write `bytes` after `pause`.
     pub(crate) fn then(mut self, pause: Duration, bytes: Vec<u8>) -> Self {
         self.pieces.push((pause, bytes));

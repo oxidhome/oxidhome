@@ -19,7 +19,8 @@
 //! - [`MediaSource::Http`] / [`MediaSource::Https`]: the same for an
 //!   MJPEG camera (a `multipart/x-mixed-replace` stream of JPEGs, demuxed
 //!   as `multipart-jpeg` if at all), with a `tcp` rule for `http` and an
-//!   `https` rule for `https`, and basic auth. A LAN camera's self-signed
+//!   `https` rule for `https`, and basic or digest auth when the camera
+//!   asks for it (`401`) from its own origin. A LAN camera's self-signed
 //!   certificate is pinned on first use under the device id.
 //!
 //! Consumers read access units.

@@ -260,6 +260,9 @@ h264-reader = "0.9.0"
 # in the graph) builds the IP-literal request URL retina connects to.
 retina = "0.4.22"
 url = "2.5.9"
+# Phase 9.2: basic/digest answers to an `http`/`https` media source's
+# `401` challenge (already in the graph via retina, same version).
+http-auth = "0.1.10"
 
 # Q9 (Phase 9): a parser panic in a media pipeline must unwind so the
 # host can contain it to that pipeline (`catch_unwind`), so `panic` stays

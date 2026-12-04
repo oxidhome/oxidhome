@@ -812,9 +812,10 @@ interface media {
     /// most 2048 bytes; no whitespace, control characters, or `#`
     /// fragment.
     path: string,
-    /// Credentials the host applies: RTSP basic or digest auth, as the
-    /// server asks; HTTP basic auth, sent with every request to the
-    /// endpoint's own origin until a redirect leaves it.
+    /// Credentials the host applies, basic or digest auth as the server
+    /// asks. Over HTTP none is sent up front: a `401` from the endpoint's
+    /// own origin is answered once (digest when it offers both), never
+    /// once a redirect left that origin.
     credential: option<credential-ref>,
   }
 

@@ -12,9 +12,12 @@
 //!   addresses are checked again; never from `https` to `http`, to
 //!   another scheme, or to a URL with userinfo. The credentials and the
 //!   device's pin go to the endpoint's own origin only.
-//! - **Auth.** Basic, sent with each request to the endpoint's origin
-//!   when the endpoint names credentials (read at connect time), until a
-//!   redirect leaves that origin. No digest.
+//! - **Auth.** Challenge-driven: no request carries credentials at
+//!   first. A `401` from the endpoint's origin, when the endpoint names
+//!   credentials (read at connect time), is answered once with basic or
+//!   digest as its `WWW-Authenticate` asks (digest when it offers both);
+//!   a second `401` fails the pipeline. Once a redirect left the origin,
+//!   no request carries them again.
 //! - **Parts.** Each part's body is at most [`MAX_PART_BYTES`] (by its
 //!   `Content-Length` or, without one, up to the next boundary, so such
 //!   a part is published when the next one starts), and its
@@ -28,9 +31,8 @@
 use std::convert::Infallible;
 use std::pin::{Pin, pin};
 
-use base64::Engine as _;
 use bytes::{Buf as _, Bytes, BytesMut};
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body_util::{BodyExt as _, Empty};
 use tokio::time::Instant;
@@ -206,17 +208,7 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
         port: endpoint.port.unwrap_or(if tls { 443 } else { 80 }),
         path: endpoint.path.clone(),
     };
-    let mut auth = source
-        .credentials()?
-        .map(|(user, password)| {
-            let token =
-                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
-            let mut value = HeaderValue::try_from(format!("Basic {token}"))
-                .map_err(|_| "the credentials don't fit an Authorization header".to_owned())?;
-            value.set_sensitive(true);
-            Ok::<_, String>(value)
-        })
-        .transpose()?;
+    let mut credentials = source.credentials()?;
     let pin = if tls {
         Some(
             PinKey::keyed(source.env.policy.instance_id(), &source.env.device)
@@ -232,16 +224,19 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
         // Once a redirect left the origin, never again: a server there
         // could send the request back to any path of the camera.
         if !at_home {
-            auth = None;
+            credentials = None;
         }
-        let exchange = request(
-            source,
-            &target,
-            auth.as_ref().filter(|_| at_home),
-            pin.clone().filter(|_| at_home),
-            deadline,
-        )
-        .await?;
+        let hop_pin = pin.clone().filter(|_| at_home);
+        let mut exchange = request(source, &target, None, hop_pin.clone(), deadline).await?;
+        // A challenge from the origin is answered once; a second `401`
+        // fails below.
+        if let (StatusCode::UNAUTHORIZED, Some((user, password))) =
+            (exchange.response.status(), &credentials)
+        {
+            let auth = answer(&target, exchange.response.headers(), user, password)?;
+            drop(exchange);
+            exchange = request(source, &target, Some(&auth), hop_pin, deadline).await?;
+        }
         let status = exchange.response.status();
         let location = exchange.response.headers().get(LOCATION);
         if let (true, Some(location)) = (is_redirect(status), location) {
@@ -259,6 +254,46 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
             .map_err(|e| format!("{}: {e}", target.origin()))?;
         return Ok((exchange, boundary));
     }
+}
+
+/// The `Authorization` answering the `401` challenge in `headers` to a
+/// `GET` of `target`: digest when offered, else basic.
+fn answer(
+    target: &Target,
+    headers: &HeaderMap,
+    user: &str,
+    password: &str,
+) -> Result<HeaderValue, String> {
+    // Never the challenge's own text: the server picks it.
+    let fail = || {
+        format!(
+            "{}: the server answered 401 without a basic or digest challenge",
+            target.origin()
+        )
+    };
+    let mut client = headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .fold(
+            http_auth::PasswordClient::builder(),
+            http_auth::PasswordClientBuilder::challenges,
+        )
+        .build()
+        .map_err(|_| fail())?;
+    let answer = client
+        .respond(&http_auth::PasswordParams {
+            username: user,
+            password,
+            uri: &target.path,
+            method: "GET",
+            body: Some(&[]),
+        })
+        .map_err(|_| fail())?;
+    let mut value = HeaderValue::try_from(answer)
+        .map_err(|_| "the credentials don't fit an Authorization header".to_owned())?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// A redirect the host follows: what the SDK's HTTP client follows.
@@ -416,11 +451,13 @@ enum State {
 /// within [`MAX_PART_BYTES`] and [`MAX_PART_HEAD_BYTES`].
 #[derive(Debug)]
 struct Parts {
-    /// `--` and the boundary.
+    /// `--` and the boundary, or the boundary alone when it starts with
+    /// `--` (a camera quirk: its delimiter lines repeat the declared
+    /// value). Such a delimiter also matches the standard line, whose
+    /// extra `--` is then skipped as a preamble or line end.
     delimiter: Vec<u8>,
-    /// A line end and [`Self::delimiter`]: the end of a body without a
-    /// length.
-    body_end: Vec<u8>,
+    /// The delimiter is the declared boundary, which starts with `--`.
+    dashed: bool,
     buf: BytesMut,
     state: State,
     /// Where the next search for a delimiter starts: none starts before.
@@ -431,11 +468,15 @@ struct Parts {
 
 impl Parts {
     fn new(boundary: &str) -> Self {
-        let delimiter = [b"--", boundary.as_bytes()].concat();
-        let body_end = [b"\n", &delimiter[..]].concat();
+        let dashed = boundary.len() > 2 && boundary.starts_with("--");
+        let delimiter = if dashed {
+            boundary.as_bytes().to_vec()
+        } else {
+            [b"--", boundary.as_bytes()].concat()
+        };
         Self {
             delimiter,
-            body_end,
+            dashed,
             buf: BytesMut::new(),
             state: State::Boundary,
             from: 0,
@@ -477,10 +518,9 @@ impl Parts {
                     return Ok(Some(self.buf.split_to(length).freeze()));
                 }
                 State::Body { length: None } => {
-                    // The body ends at the line end before the next
-                    // boundary.
-                    let Some(at) = find(&self.buf, &mut self.from, &self.body_end) else {
-                        if self.buf.len() > MAX_PART_BYTES + self.body_end.len() + 1 {
+                    let Some(at) = self.body_end() else {
+                        // `\r\n--` and the delimiter may follow the body.
+                        if self.buf.len() > MAX_PART_BYTES + self.delimiter.len() + 4 {
                             return Err(too_big());
                         }
                         return Ok(None);
@@ -498,6 +538,24 @@ impl Parts {
                     return Ok(Some(self.buf.split_to(end).freeze()));
                 }
             }
+        }
+    }
+
+    /// Where the line end before the next delimiter line is (with a
+    /// dashed delimiter, also before a standard `--` and the delimiter).
+    fn body_end(&mut self) -> Option<usize> {
+        loop {
+            let at = find(&self.buf, &mut self.from, &self.delimiter)?;
+            let before = &self.buf[..at];
+            let before = if self.dashed {
+                before.strip_suffix(b"--").unwrap_or(before)
+            } else {
+                before
+            };
+            if before.ends_with(b"\n") {
+                return Some(before.len() - 1);
+            }
+            self.from = at + 1;
         }
     }
 
@@ -605,6 +663,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use base64::Engine as _;
     use oxidhome_manifest::{ConfigValue, InstanceConfig, NetworkRule, SecretString};
 
     use super::super::test_http::{Reply, Server, jpeg, mjpeg_head, part, self_signed};
@@ -923,89 +982,193 @@ mod tests {
         assert_eq!(server.requests().len(), 0, "nothing connected");
     }
 
+    const BASIC: &str = "Basic realm=\"cam\"";
+    const DIGEST: &str = "Digest realm=\"cam\", nonce=\"dcd98b7102dd2f0e\"";
+
+    /// The `authorization` header of a request head.
+    fn authorization(head: &str) -> Option<&str> {
+        head.lines()
+            .find_map(|l| l.strip_prefix("authorization: "))
+            .map(str::trim)
+    }
+
+    /// Whether `head` carries the answer of `admin` / [`PASSWORD`] to
+    /// `challenges`, as `http_auth` computes it.
+    fn answers(head: &str, challenges: &[&str]) -> bool {
+        let uri = head.split_whitespace().nth(1).unwrap_or_default();
+        let mut client = challenges
+            .iter()
+            .fold(http_auth::PasswordClient::builder(), |b, c| b.challenges(c))
+            .build()
+            .expect("challenge");
+        let expected = client
+            .respond(&http_auth::PasswordParams {
+                username: "admin",
+                password: PASSWORD,
+                uri,
+                method: "GET",
+                body: Some(&[]),
+            })
+            .unwrap();
+        authorization(head) == Some(expected.as_str())
+    }
+
+    /// Answers `serve` to a request that answers `challenges`, and the
+    /// challenges to any other.
+    fn guarded(
+        challenges: &'static [&'static str],
+        serve: impl Fn(&str) -> Reply + Send + Sync + 'static,
+    ) -> impl Fn(&str) -> Reply + Send + Sync + 'static {
+        move |head| {
+            if answers(head, challenges) {
+                serve(head)
+            } else {
+                Reply::challenge(challenges)
+            }
+        }
+    }
+
+    /// An `http` source with credentials for a loopback server, under a
+    /// rule for any loopback port.
+    fn with_credentials(server: &Server) -> NetworkSource {
+        source(&Options {
+            scheme: Scheme::Http,
+            rules: vec!["tcp://127.0.0.1:*".into()],
+            host: "127.0.0.1",
+            port: server.addr.port(),
+            dns: &[],
+            credential: true,
+        })
+    }
+
     #[tokio::test]
-    async fn credentials_go_home_only_and_never_show() {
+    async fn auth_answers_the_challenge() {
+        let cases: [(&'static [&'static str], &str); 4] = [
+            (&[BASIC], "Basic "),
+            (&[DIGEST], "Digest "),
+            // Digest when both are offered, in either order.
+            (&[BASIC, DIGEST], "Digest "),
+            (&[DIGEST, BASIC], "Digest "),
+        ];
+        for (challenges, scheme) in cases {
+            let server = Server::start(guarded(challenges, |_| Reply::open(stream(1, true)))).await;
+            let units = take(&with_credentials(&server), 1).await.unwrap();
+            assert_eq!(&units[0].data[..], &jpeg(0)[..]);
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            // Nothing up front.
+            assert_eq!(authorization(&requests[0]), None, "{requests:?}");
+            let auth = authorization(&requests[1]).unwrap();
+            assert!(auth.starts_with(scheme), "{challenges:?}: {auth}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_answer_or_no_challenge_fails_the_source() {
         let (logs, _guard) = capture_logs();
-        // The server echoes the request (credentials and all) in its
-        // reason phrase.
-        let server = Server::start(|request| {
-            let line = request.replace("\r\n", " | ");
-            Reply::open(format!("HTTP/1.1 401 {line}\r\ncontent-length: 0\r\n\r\n").into_bytes())
+        // Refused again; the second `401` echoes the request (credentials
+        // and all) in its reason phrase.
+        let server = Server::start(|head| {
+            if authorization(head).is_none() {
+                Reply::challenge(&[BASIC])
+            } else {
+                let line = head.replace("\r\n", " | ");
+                Reply::open(
+                    format!("HTTP/1.1 401 {line}\r\ncontent-length: 0\r\n\r\n").into_bytes(),
+                )
+            }
         })
         .await;
-        let mut echoed = loopback(&server);
-        echoed.plan.endpoint.credential = Some(wit::CredentialRef {
-            username_key: "user".into(),
-            password_key: "password".into(),
-        });
-        let why = take(&echoed, 1).await.unwrap_err();
-        let token = base64::engine::general_purpose::STANDARD.encode(format!("admin:{PASSWORD}"));
-        assert!(server.requests()[0].contains(&format!("authorization: Basic {token}")));
+        let refused = with_credentials(&server);
+        let why = take(&refused, 1).await.unwrap_err();
         assert!(why.contains("401"), "{why}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "answered once: {requests:?}");
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("admin:{PASSWORD}"));
+        assert_eq!(
+            authorization(&requests[1]),
+            Some(format!("Basic {token}").as_str())
+        );
+        // A digest answer, refused.
+        let digest = Server::start(|_| Reply::challenge(&[DIGEST])).await;
+        let why_digest = take(&with_credentials(&digest), 1).await.unwrap_err();
+        assert!(why_digest.contains("401"), "{why_digest}");
+        assert_eq!(digest.requests().len(), 2);
         let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
-        for text in [&why, &logs, &format!("{echoed:?}")] {
+        for text in [&why, &why_digest, &logs, &format!("{refused:?}")] {
             assert!(!text.contains(PASSWORD), "{text}");
             assert!(!text.contains(&token), "{text}");
         }
-        // A redirect within the origin keeps them.
-        let home = Server::start(|request| {
-            if request.starts_with("GET /live ") {
+        // No supported challenge, or none at all: not answered.
+        let cases: [&'static [&'static str]; 2] = [&["Negotiate"], &[]];
+        for challenges in cases {
+            let server = Server::start(|_| Reply::challenge(challenges)).await;
+            let why = take(&with_credentials(&server), 1).await.unwrap_err();
+            assert!(why.contains("without a basic or digest challenge"), "{why}");
+            assert_eq!(server.requests().len(), 1);
+        }
+        // Without credentials, a `401` just fails.
+        let server = Server::start(|_| Reply::challenge(&[BASIC])).await;
+        let why = take(&loopback(&server), 1).await.unwrap_err();
+        assert!(why.contains("401 Unauthorized"), "{why}");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn credentials_go_home_only() {
+        // A redirect within the origin: each hop is challenged and
+        // answered.
+        let home = Server::start(guarded(&[DIGEST], |head| {
+            if head.starts_with("GET /live ") {
                 Reply::open(stream(1, true))
             } else {
                 Reply::redirect("/live")
             }
-        })
+        }))
         .await;
-        let mut kept = loopback(&home);
-        kept.plan.endpoint.credential = echoed.plan.endpoint.credential.clone();
-        take(&kept, 1).await.unwrap();
-        assert!(home.requests()[1].starts_with("GET /live "));
-        assert!(home.requests()[1].contains(&format!("authorization: Basic {token}")));
-        // A redirect to another origin (another port) drops them.
-        let target = Server::start(|_| Reply::open(stream(1, true))).await;
+        take(&with_credentials(&home), 1).await.unwrap();
+        let requests = home.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert!(requests[2].starts_with("GET /live "), "{requests:?}");
+        assert_eq!(authorization(&requests[2]), None, "{requests:?}");
+        assert!(answers(&requests[3], &[DIGEST]), "{requests:?}");
+        // A redirect to another origin (another port) drops them: its
+        // challenge isn't answered.
+        let target = Server::start(|_| Reply::challenge(&[BASIC])).await;
         let to = format!("http://127.0.0.1:{}/", target.addr.port());
-        let hop = Server::start(move |_| Reply::redirect(&to)).await;
-        let port = hop.addr.port();
-        let away = source(&Options {
-            scheme: Scheme::Http,
-            rules: vec!["tcp://127.0.0.1:*".into()],
-            host: "127.0.0.1",
-            port,
-            dns: &[],
-            credential: true,
-        });
-        take(&away, 1).await.unwrap();
-        assert!(hop.requests()[0].contains("authorization: Basic"));
-        assert!(!target.requests()[0].contains("authorization"));
+        let hop = Server::start(guarded(&[BASIC], move |_| Reply::redirect(&to))).await;
+        let why = take(&with_credentials(&hop), 1).await.unwrap_err();
+        assert!(
+            why.starts_with(&format!("http://127.0.0.1:{}: ", target.addr.port())),
+            "{why}"
+        );
+        assert!(why.contains("401 Unauthorized"), "{why}");
+        assert_eq!(hop.requests().len(), 2);
+        let requests = target.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(authorization(&requests[0]), None, "{requests:?}");
         // Nor when the other origin sends it back.
         let away_to = Arc::new(std::sync::OnceLock::<String>::new());
         let to = Arc::clone(&away_to);
-        let home = Server::start(move |request| {
-            if request.starts_with("GET /back ") {
+        let home = Server::start(guarded(&[BASIC], move |head| {
+            if head.starts_with("GET /back ") {
                 Reply::open(stream(1, true))
             } else {
                 Reply::redirect(to.get().unwrap())
             }
-        })
+        }))
         .await;
         let back = format!("http://127.0.0.1:{}/back", home.addr.port());
         let bounce = Server::start(move |_| Reply::redirect(&back)).await;
         away_to
             .set(format!("http://127.0.0.1:{}/", bounce.addr.port()))
             .unwrap();
-        let there = source(&Options {
-            scheme: Scheme::Http,
-            rules: vec!["tcp://127.0.0.1:*".into()],
-            host: "127.0.0.1",
-            port: home.addr.port(),
-            dns: &[],
-            credential: true,
-        });
-        take(&there, 1).await.unwrap();
+        let why = take(&with_credentials(&home), 1).await.unwrap_err();
+        assert!(why.contains("401 Unauthorized"), "{why}");
         let requests = home.requests();
-        assert!(requests[0].contains("authorization: Basic"), "{requests:?}");
-        assert!(requests[1].starts_with("GET /back "), "{requests:?}");
-        assert!(!requests[1].contains("authorization"), "{requests:?}");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[2].starts_with("GET /back "), "{requests:?}");
+        assert_eq!(authorization(&requests[2]), None, "{requests:?}");
     }
 
     #[tokio::test]
@@ -1139,6 +1302,53 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_boundary_may_start_with_dashes() {
+        // The quirk: the delimiter lines repeat the declared value; and
+        // the standard form, `--` before it.
+        for line in ["--myboundary", "----myboundary"] {
+            let mut body = b"\r\n".to_vec();
+            for n in 0..4 {
+                // `part` writes `--` and its boundary.
+                body.extend(part(&line[2..], &jpeg(n), n % 2 == 1));
+            }
+            body.extend(format!("{line}\r\n").into_bytes());
+            for size in [1, 3, body.len()] {
+                let mut parts = Parts::new("--myboundary");
+                let mut got = Vec::new();
+                for chunk in body.chunks(size) {
+                    parts.push(chunk);
+                    while let Some(p) = parts.next().unwrap() {
+                        got.push(p);
+                    }
+                }
+                let want: Vec<Vec<u8>> = (0..4).map(jpeg).collect();
+                assert_eq!(got, want, "{line}, chunks of {size}");
+            }
+            let mut parts = Parts::new("--myboundary");
+            parts.push(format!("{line}--\r\n").as_bytes());
+            assert!(parts.next().unwrap_err().contains("closed"));
+        }
+        // `--` alone is a standard boundary.
+        assert_eq!(Parts::new("--").delimiter, b"----");
+    }
+
+    #[tokio::test]
+    async fn a_dashed_boundary_is_served() {
+        let server = Server::start(|_| {
+            let mut body = mjpeg_head("--myboundary");
+            for n in 0..2 {
+                // Lines of `--myboundary`, without lengths.
+                body.extend(part("myboundary", &jpeg(n), false));
+            }
+            body.extend(b"--myboundary\r\n");
+            Reply::open(body)
+        })
+        .await;
+        let units = take(&loopback(&server), 2).await.unwrap();
+        assert_eq!(&units[1].data[..], &jpeg(1)[..]);
+    }
+
+    #[test]
     fn boundaries_are_read_from_the_content_type() {
         let parse = |v: &str| {
             let mut headers = HeaderMap::new();
@@ -1167,6 +1377,10 @@ mod tests {
         );
         assert!(parse("multipart/x-mixed-replace; boundary=\"a \"").is_err());
         assert!(parse("multipart/mixed; boundary=frame").is_err());
+        assert_eq!(
+            parse("multipart/x-mixed-replace;boundary=\"--myboundary\"").unwrap(),
+            "--myboundary"
+        );
     }
 
     #[test]
