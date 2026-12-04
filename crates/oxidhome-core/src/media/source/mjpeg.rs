@@ -267,7 +267,7 @@ fn answer(
     // Never the challenge's own text: the server picks it.
     let fail = || {
         format!(
-            "{}: the server answered 401 without a basic or digest challenge",
+            "{}: the server answered 401 without a basic or digest challenge the host can answer",
             target.origin()
         )
     };
@@ -287,7 +287,9 @@ fn answer(
             password,
             uri: &target.path,
             method: "GET",
-            body: Some(&[]),
+            // No body: `qop=auth`. http-auth 0.1.10 hashes `auth-int`
+            // wrong (the body, not its hash), so it's never picked.
+            body: None,
         })
         .map_err(|_| fail())?;
     let mut value = HeaderValue::try_from(answer)
@@ -468,7 +470,9 @@ struct Parts {
 
 impl Parts {
     fn new(boundary: &str) -> Self {
-        let dashed = boundary.len() > 2 && boundary.starts_with("--");
+        // Not all dashes: `--` and such a boundary would match it at the
+        // line start, not after the standard `--`.
+        let dashed = boundary.starts_with("--") && boundary.bytes().any(|b| b != b'-');
         let delimiter = if dashed {
             boundary.as_bytes().to_vec()
         } else {
@@ -984,6 +988,10 @@ mod tests {
 
     const BASIC: &str = "Basic realm=\"cam\"";
     const DIGEST: &str = "Digest realm=\"cam\", nonce=\"dcd98b7102dd2f0e\"";
+    /// RFC 7616's example: `auth` and `auth-int` offered.
+    const DIGEST_QOP: &str = "Digest realm=\"cam\", qop=\"auth, auth-int\", algorithm=SHA-256, \
+         nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", \
+         opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\"";
 
     /// The `authorization` header of a request head.
     fn authorization(head: &str) -> Option<&str> {
@@ -993,24 +1001,36 @@ mod tests {
     }
 
     /// Whether `head` carries the answer of `admin` / [`PASSWORD`] to
-    /// `challenges`, as `http_auth` computes it.
+    /// `challenges` (with `qop=auth` when one is offered), as `http_auth`
+    /// computes it with the request's `cnonce`.
     fn answers(head: &str, challenges: &[&str]) -> bool {
-        let uri = head.split_whitespace().nth(1).unwrap_or_default();
-        let mut client = challenges
+        let Some(auth) = authorization(head) else {
+            return false;
+        };
+        let params = http_auth::PasswordParams {
+            username: "admin",
+            password: PASSWORD,
+            uri: head.split_whitespace().nth(1).unwrap_or_default(),
+            method: "GET",
+            body: None,
+        };
+        let client = challenges
             .iter()
             .fold(http_auth::PasswordClient::builder(), |b, c| b.challenges(c))
             .build()
             .expect("challenge");
-        let expected = client
-            .respond(&http_auth::PasswordParams {
-                username: "admin",
-                password: PASSWORD,
-                uri,
-                method: "GET",
-                body: Some(&[]),
-            })
-            .unwrap();
-        authorization(head) == Some(expected.as_str())
+        let expected = match client {
+            http_auth::PasswordClient::Digest(mut digest) => {
+                let cnonce = auth
+                    .split("cnonce=\"")
+                    .nth(1)
+                    .and_then(|v| v.split('"').next())
+                    .unwrap_or_default();
+                digest.respond_with_testing_cnonce(&params, cnonce)
+            }
+            mut other => other.respond(&params),
+        };
+        expected.is_ok_and(|e| e == auth)
     }
 
     /// Answers `serve` to a request that answers `challenges`, and the
@@ -1043,12 +1063,13 @@ mod tests {
 
     #[tokio::test]
     async fn auth_answers_the_challenge() {
-        let cases: [(&'static [&'static str], &str); 4] = [
+        let cases: [(&'static [&'static str], &str); 5] = [
             (&[BASIC], "Basic "),
             (&[DIGEST], "Digest "),
             // Digest when both are offered, in either order.
             (&[BASIC, DIGEST], "Digest "),
             (&[DIGEST, BASIC], "Digest "),
+            (&[DIGEST_QOP], "Digest "),
         ];
         for (challenges, scheme) in cases {
             let server = Server::start(guarded(challenges, |_| Reply::open(stream(1, true)))).await;
@@ -1060,6 +1081,9 @@ mod tests {
             assert_eq!(authorization(&requests[0]), None, "{requests:?}");
             let auth = authorization(&requests[1]).unwrap();
             assert!(auth.starts_with(scheme), "{challenges:?}: {auth}");
+            if challenges == [DIGEST_QOP] {
+                assert!(auth.contains("qop=auth,"), "{auth}");
+            }
         }
     }
 
@@ -1328,8 +1352,12 @@ mod tests {
             parts.push(format!("{line}--\r\n").as_bytes());
             assert!(parts.next().unwrap_err().contains("closed"));
         }
-        // `--` alone is a standard boundary.
+        // All dashes is a standard boundary.
         assert_eq!(Parts::new("--").delimiter, b"----");
+        let mut parts = Parts::new("---");
+        parts.push(&part("---", &jpeg(0), true));
+        parts.push(b"-----\r\n");
+        assert_eq!(parts.next().unwrap().unwrap(), jpeg(0));
     }
 
     #[tokio::test]
