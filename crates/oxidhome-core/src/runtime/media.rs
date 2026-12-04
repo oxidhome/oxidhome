@@ -83,7 +83,9 @@ impl PluginState {
                 network.clone(),
                 SourceEnv {
                     policy: std::sync::Arc::clone(&self.network),
+                    tls: self.tls_client(),
                     config: std::sync::Arc::new(self.config.clone()),
+                    device: device.to_owned(),
                 },
             )),
         };
@@ -859,7 +861,7 @@ mod tests {
                     });
                     p.steps = vec![PipelineStep::Demux(ContainerFormat::MultipartJpeg)];
                 }),
-                "unavailable",
+                "ok",
             ),
             (
                 "https source",
@@ -869,7 +871,29 @@ mod tests {
                         ..ep()
                     });
                 }),
+                "ok",
+            ),
+            (
+                "http source as mpeg-ts",
+                with(|p| {
+                    p.source = MediaSource::Http(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    });
+                    p.steps = vec![PipelineStep::Demux(ContainerFormat::MpegTs)];
+                }),
                 "unavailable",
+            ),
+            (
+                "https source as rtp",
+                with(|p| {
+                    p.source = MediaSource::Https(NetworkEndpoint {
+                        credential: None,
+                        ..ep()
+                    });
+                    p.steps = vec![PipelineStep::Demux(ContainerFormat::Rtp)];
+                }),
+                "invalid-argument",
             ),
             (
                 // Before `unavailable`, whatever the build serves.

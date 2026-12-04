@@ -812,7 +812,9 @@ interface media {
     /// most 2048 bytes; no whitespace, control characters, or `#`
     /// fragment.
     path: string,
-    /// Credentials the host applies (RTSP/HTTP basic or digest auth).
+    /// Credentials the host applies: RTSP basic or digest auth, as the
+    /// server asks; HTTP basic auth, sent with every request to the
+    /// endpoint's own origin (never after a redirect elsewhere).
     credential: option<credential-ref>,
   }
 
@@ -849,10 +851,21 @@ interface media {
     /// (the first counted from the start of the connect), on a message
     /// over 1 MiB, and when the server ends the session.
     rtsp(network-endpoint),
-    /// HTTP (`http://`), e.g. MJPEG-over-HTTP pulled from a camera.
+    /// MJPEG over HTTP (`http://`): a `multipart/x-mixed-replace` stream
+    /// of JPEGs, one MJPEG video track, each JPEG timed on arrival. The
+    /// pipeline's `demux` step, if any, must be `multipart-jpeg` (other
+    /// containers answer `unavailable`). Without a `Content-Length` a
+    /// part ends at the next boundary. A part that isn't a JPEG is
+    /// dropped. The pipeline fails when connecting (lookup to the response
+    /// head, redirects included) takes over 10 seconds, when 15 seconds
+    /// pass without a JPEG (the first counted from the start of the
+    /// connect), on a part over 8 MiB or a malformed or closed multipart
+    /// stream, and when the server ends the response.
     http(network-endpoint),
-    /// HTTPS (`https://`). A self-signed certificate on a LAN device is
-    /// trusted on first use, as for `wasi:http`.
+    /// The same over HTTPS (`https://`). A self-signed certificate on a
+    /// LAN device is trusted on first use, as for `wasi:http`, and pinned
+    /// under the device's id (`key:<device-id>`), so the pin follows the
+    /// device to any address.
     https(network-endpoint),
     /// Plugin produces bytes via host-managed pipes, one per track. Used
     /// for proprietary protocols where the plugin must do

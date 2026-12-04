@@ -46,7 +46,7 @@ use super::tls::{Connected, TlsClient};
 use crate::state::tls_pins::PinKey;
 
 /// What the HTTP connection runs over: plain TCP or TLS.
-trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+pub(crate) trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 
 /// Connect timeout when the plugin sets none.
@@ -120,7 +120,7 @@ const MAX_AUTHORITY_LEN: usize = 512;
 const MAX_PATH_LEN: usize = 8 * 1024;
 /// Largest response head (headers, counting each name per value) the
 /// host keeps; also hyper's read-buffer cap.
-const MAX_RESPONSE_HEAD: usize = 64 * 1024;
+pub(crate) const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Most bytes one `fields` map may hold (upstream's default is 128 KiB).
 /// The SDK copies it as `streaming::http::MAX_HEADER_BYTES`; a unit test
 /// keeps the two equal.
@@ -340,6 +340,11 @@ impl HttpHooks {
     pub(crate) fn new(policy: Arc<NetworkPolicy>, tls: Arc<TlsClient>) -> Self {
         Self { policy, tls }
     }
+
+    /// The TLS client `https://` requests use (and its pins).
+    pub(crate) fn tls(&self) -> &Arc<TlsClient> {
+        &self.tls
+    }
 }
 
 impl WasiHttpHooks for HttpHooks {
@@ -471,17 +476,26 @@ async fn secure(
     }
 }
 
+/// An HTTP/1.1 connection, which must be driven for its requests to
+/// make progress.
+pub(crate) type Http1Connection<B> =
+    hyper::client::conn::http1::Connection<TokioIo<Box<dyn Io>>, B>;
+/// An HTTP/1.1 connection's request sender, and the connection.
+pub(crate) type Http1<B> = (
+    hyper::client::conn::http1::SendRequest<B>,
+    Http1Connection<B>,
+);
+
 /// HTTP/1.1 handshake on `stream`, by `deadline`.
-async fn handshake(
+async fn handshake<B>(
     stream: Box<dyn Io>,
     deadline: tokio::time::Instant,
-) -> Result<
-    (
-        hyper::client::conn::http1::SendRequest<WasiBody>,
-        hyper::client::conn::http1::Connection<TokioIo<Box<dyn Io>>, WasiBody>,
-    ),
-    Error,
-> {
+) -> Result<Http1<B>, Error>
+where
+    B: http_body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     tokio::time::timeout_at(
         deadline,
         hyper::client::conn::http1::Builder::new()
@@ -494,10 +508,43 @@ async fn handshake(
     .map_err(Error::from)
 }
 
+/// Open an HTTP/1.1 connection to `host:port` (the request's `target`)
+/// at the first of `addrs` (already checked by the policy) that
+/// answers, with TLS when `tls` names the client (and the pin key, if
+/// the request named one), all by `deadline`.
+///
+/// # Errors
+///
+/// The connect, TLS (a pin refusal is audited) or handshake failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open<B>(
+    policy: &Arc<NetworkPolicy>,
+    tls: Option<(&TlsClient, Option<PinKey>)>,
+    addrs: Vec<SocketAddr>,
+    target: &str,
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<Http1<B>, Error>
+where
+    B: http_body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let stream = connect_any(addrs, deadline).await?;
+    let stream: Box<dyn Io> = match tls {
+        Some((client, keyed)) => {
+            secure(policy, client, stream, target, host, port, keyed, deadline).await?
+        }
+        None => Box::new(stream),
+    };
+    handshake(stream, deadline).await
+}
+
 /// Response headers stay in host memory as long as the plugin keeps the
 /// response; refuse a head over [`MAX_RESPONSE_HEAD`], counting each
 /// name once per value.
-fn check_response_head(headers: &http::HeaderMap) -> Result<(), Error> {
+pub(crate) fn check_response_head(headers: &http::HeaderMap) -> Result<(), Error> {
     let head: usize = headers
         .iter()
         .map(|(name, value)| name.as_str().len() + value.len())
@@ -512,7 +559,7 @@ fn check_response_head(headers: &http::HeaderMap) -> Result<(), Error> {
 
 /// Maps a hyper error, reporting a response head that overflowed the
 /// parser's buffer as a header-section size error.
-fn hyper_error(err: hyper::Error) -> Error {
+pub(crate) fn hyper_error(err: hyper::Error) -> Error {
     if err.is_parse_too_large() {
         Error::HttpResponseHeaderSectionSize(None)
     } else {
@@ -640,23 +687,16 @@ async fn send(
     .await
     .map_err(|_| Error::ConnectionTimeout)??;
 
-    let stream = connect_any(addrs, deadline).await?;
-    let stream: Box<dyn Io> = if tls {
-        secure(
-            &policy,
-            &tls_client,
-            stream,
-            &target,
-            &host,
-            port,
-            keyed,
-            deadline,
-        )
-        .await?
-    } else {
-        Box::new(stream)
-    };
-    let (mut sender, conn) = handshake(stream, deadline).await?;
+    let (mut sender, conn) = open(
+        &policy,
+        tls.then_some((&*tls_client, keyed)),
+        addrs,
+        &target,
+        &host,
+        port,
+        deadline,
+    )
+    .await?;
 
     // The request line carries only the path; the authority went into
     // the `Host` header (`wasmtime-wasi-http` sets it).

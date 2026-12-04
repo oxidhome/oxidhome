@@ -4,7 +4,8 @@
 //!
 //! A malformed description is refused with `invalid-argument`. A
 //! well-formed one asking for something this build can't do (an `http`
-//! or `https` source, a transcoding step, a sink other than the host's
+//! or `https` source demuxed as anything but `multipart-jpeg`, a
+//! transcoding step, a sink other than the host's
 //! own live view, a snapshot source, motion activation) is refused with
 //! `unavailable`, and only once the whole description passed the
 //! `invalid-argument` checks, so a plugin sees the same answer whatever
@@ -65,6 +66,10 @@ pub struct NetworkPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
     Rtsp,
+    /// MJPEG (`multipart/x-mixed-replace`) over `http://`.
+    Http,
+    /// MJPEG over `https://`.
+    Https,
 }
 
 /// Every `credential-ref` of `pipeline`: its source's and its snapshot's.
@@ -101,12 +106,15 @@ pub fn validate_pipeline(pipeline: &wit::MediaPipeline) -> Result<Plan, types::E
         return Err(types::Error::Unavailable(msg));
     }
     let network = match &pipeline.source {
-        wit::MediaSource::Rtsp(endpoint) => Some(NetworkPlan {
-            scheme: Scheme::Rtsp,
-            endpoint: endpoint.clone(),
-        }),
-        _ => None,
-    };
+        wit::MediaSource::Rtsp(endpoint) => Some((Scheme::Rtsp, endpoint)),
+        wit::MediaSource::Http(endpoint) => Some((Scheme::Http, endpoint)),
+        wit::MediaSource::Https(endpoint) => Some((Scheme::Https, endpoint)),
+        wit::MediaSource::PluginPipe(_) => None,
+    }
+    .map(|(scheme, endpoint)| NetworkPlan {
+        scheme,
+        endpoint: endpoint.clone(),
+    });
     Ok(Plan {
         tracks: check.tracks,
         network,
@@ -183,11 +191,9 @@ impl Check {
 
     fn source(&mut self, source: &wit::MediaSource) {
         match source {
-            wit::MediaSource::Rtsp(ep) => self.endpoint("source", ep),
-            wit::MediaSource::Http(ep) | wit::MediaSource::Https(ep) => {
-                self.endpoint("source", ep);
-                self.unavailable("this host can't open http sources yet");
-            }
+            wit::MediaSource::Rtsp(ep)
+            | wit::MediaSource::Http(ep)
+            | wit::MediaSource::Https(ep) => self.endpoint("source", ep),
             wit::MediaSource::PluginPipe(cfg) => self.pipe(cfg),
         }
     }
@@ -364,6 +370,14 @@ impl Check {
         if !ok {
             self.invalid(format!(
                 "demux({container:?}) doesn't match the source's framing"
+            ));
+        } else if matches!(
+            source,
+            wit::MediaSource::Http(_) | wit::MediaSource::Https(_)
+        ) && container != C::MultipartJpeg
+        {
+            self.unavailable(format!(
+                "this host takes http sources as multipart-jpeg only, not {container:?}"
             ));
         }
     }
