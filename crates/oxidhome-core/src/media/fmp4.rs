@@ -271,11 +271,19 @@ impl Muxer {
             return Ok(None);
         };
         let next_pts = track.held.as_ref().map_or(held.pts, |u| u.pts);
+        // A gap that isn't positive, or is longer than MAX_GAP (a new
+        // RTP source, units dropped for a slow viewer), takes the
+        // previous duration: the timeline stays continuous and in step
+        // with the other track.
+        let max = u64::from(track.params.clock_rate.max(1)) * MAX_GAP_SECS;
         let duration = match next_pts.checked_sub(held.pts) {
-            Some(d) if d > 0 => u32::try_from(d).unwrap_or(u32::MAX),
+            Some(d) if d > 0 && d <= max => {
+                let d = u32::try_from(d).unwrap_or(u32::MAX);
+                track.last_duration = d;
+                d
+            }
             _ => track.last_duration,
         };
-        track.last_duration = duration;
         let time = track.next_time.unwrap_or(0);
         track.next_time = Some(time.saturating_add(u64::from(duration)));
         let id = track.id;
@@ -284,11 +292,19 @@ impl Muxer {
     }
 }
 
+/// Longest gap between two units of a track taken as a duration.
+const MAX_GAP_SECS: u64 = 5;
+
 /// A first guess at a sample's duration, before two units gave one:
-/// 30 fps video, a 1024-sample AAC frame, a 20 ms Opus packet.
+/// 30 fps video, a 1024-sample AAC frame, a 20 ms Opus packet (in the
+/// track's clock, which for AAC needn't be its sample rate).
 fn default_duration(p: &CodecParams) -> u32 {
     match p.codec {
-        Codec::Aac => 1024,
+        Codec::Aac => {
+            let rate = u64::from(p.sample_rate.unwrap_or(p.clock_rate).max(1));
+            let d = u64::from(p.clock_rate) * 1024 / rate;
+            u32::try_from(d).unwrap_or(u32::MAX).max(1)
+        }
         _ if p.codec.is_video() => (p.clock_rate / 30).max(1),
         _ => (p.clock_rate / 50).max(1),
     }
@@ -397,6 +413,13 @@ type Entry = (mp4::Codec, String, (u16, u16));
 /// The sample entry of track `source`.
 fn sample_entry(source: u8, p: &CodecParams) -> Result<Entry, MuxError> {
     let incomplete = |why| MuxError::Incomplete { track: source, why };
+    // `avcC` / `hvcC` store a parameter set's length in 16 bits.
+    if p.parameter_sets
+        .iter()
+        .any(|s| s.len() > usize::from(u16::MAX))
+    {
+        return Err(incomplete("parameter set over 64 KiB"));
+    }
     match p.codec {
         Codec::H264 => avc(p, incomplete),
         Codec::H265 => hevc(p, incomplete),
@@ -745,6 +768,7 @@ fn h265_sps(nal: &[u8]) -> Option<H265Sps> {
         bit_depth_chroma_minus8: u8::try_from(bit_depth_chroma_minus8).ok()?,
         dimensions: (width, height),
     })
+    .filter(|i| i.dimensions.0 > 0 && i.dimensions.1 > 0)
 }
 
 #[cfg(test)]
@@ -1011,6 +1035,35 @@ mod tests {
             Muxer::new(&[no_pps]).unwrap_err(),
             MuxError::Incomplete { track: 0, .. }
         ));
+    }
+
+    #[test]
+    fn a_long_gap_keeps_the_previous_duration() {
+        let mut m = Muxer::new(&[h264()]).unwrap();
+        let mut stream = Vec::new();
+        // A new source jumps the clock by an hour.
+        for pts in [
+            0,
+            3000,
+            6000,
+            6000 + 90_000 * 3600,
+            6000 + 90_000 * 3600 + 3000,
+        ] {
+            if let Some(f) = m.push(unit(0, pts, pts == 0, b"v")).unwrap() {
+                stream.extend(f);
+            }
+        }
+        let times: Vec<_> = parse_fragments(&stream)
+            .iter()
+            .map(|f| (f.1, f.2))
+            .collect();
+        assert_eq!(times, [(0, 3000), (3000, 3000), (6000, 3000), (9000, 3000)]);
+        // AAC over a 90 kHz clock: a 1024-sample frame in that clock.
+        let ts = CodecParams {
+            clock_rate: 90_000,
+            ..audio(Codec::Aac, 16_000)
+        };
+        assert_eq!(default_duration(&ts), 5760);
     }
 
     #[test]

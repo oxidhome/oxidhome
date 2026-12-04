@@ -161,6 +161,15 @@ fn streamable(state: &ApiState, device: &str) -> Result<(), StreamError> {
         .media()
         .pipeline(device)
         .ok_or(StreamError::NoPipeline)?;
+    // A pipeline that ended (failed, or stopped and not yet removed)
+    // has nothing to stream.
+    if matches!(
+        view.status,
+        crate::host_impl::streaming_plugin::oxidhome::plugin::media::PipelineStatus::Failed(_)
+            | crate::host_impl::streaming_plugin::oxidhome::plugin::media::PipelineStatus::Stopped
+    ) {
+        return Err(StreamError::NoPipeline);
+    }
     match refusal(&view) {
         Some(why) => Err(StreamError::Unsupported(why)),
         None => Ok(()),
@@ -434,9 +443,13 @@ impl Session {
         // Detach before the close handshake: a lingering client
         // mustn't keep the pipeline wanted.
         drop(consumer);
-        // A client that stopped reading gets no close frame; others get
-        // one, but never wait long for it.
-        if end.code != End::SEND.code || end.reason != End::SEND.reason {
+        // A client that stopped reading gets no close frame; one that
+        // closed gets its close echoed (queued by the socket, flushed
+        // here); others get one. Never waited on for long.
+        if end.reason == End::CLIENT.reason {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, futures_util::SinkExt::close(&mut socket))
+                .await;
+        } else if end.reason != End::SEND.reason {
             let reason = detail.unwrap_or_else(|| end.reason.to_owned());
             let close = socket.send(Message::Close(Some(CloseFrame {
                 code: end.code,
@@ -948,10 +961,15 @@ mod tests {
         let t = f.token(&["cam"]);
         let mut ws = f.ws("", Some(&t.plaintext)).await.unwrap();
         assert!(matches!(next(&mut ws).await, WsMessage::Text(_)));
+        let (_, body) = f.session(&t.plaintext).await;
+        let url = body["url"].as_str().unwrap().to_owned();
         tokens
             .update_role("cam", br#"[{"actions":["blob.read"]}]"#)
             .unwrap();
         assert_eq!(close_code(&mut ws).await, close_code::POLICY);
+        // A ticket minted before is checked against the roles now.
+        let query = &url[url.find('?').unwrap()..];
+        assert_eq!(status(f.ws(query, None).await.unwrap_err()), 403);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !f.warn_rows().iter().any(|r| {
                 r.execution_outcome
@@ -1062,6 +1080,12 @@ mod tests {
         assert!(matches!(next(&mut ws).await, WsMessage::Text(_)));
         assert!(f.media.stop("cam"));
         assert_eq!(close_code(&mut ws).await, close_code::NORMAL);
+        // An ended pipeline mints no ticket and opens no stream.
+        assert_eq!(f.session(&member.plaintext).await.0, 404);
+        assert_eq!(
+            status(f.ws("", Some(&member.plaintext)).await.unwrap_err()),
+            404
+        );
     }
 
     #[tokio::test]
@@ -1086,6 +1110,17 @@ mod tests {
         // A query longer than any ticket is refused outright.
         let long = format!("?tk={}", "a".repeat(ui_ticket::MAX_TICKET_LEN + 1));
         assert_eq!(status(f.ws(&long, None).await.unwrap_err()), 400);
+    }
+
+    #[tokio::test]
+    async fn a_client_close_is_echoed() {
+        let f = Fixture::new(VideoCodec::H264, ActivationPolicy::Always).await;
+        f.feed_gop();
+        let member = f.token(&["member"]);
+        let mut ws = f.ws("", Some(&member.plaintext)).await.unwrap();
+        assert!(matches!(next(&mut ws).await, WsMessage::Text(_)));
+        ws.close(None).await.unwrap();
+        assert_eq!(close_code(&mut ws).await, 1005);
     }
 
     #[tokio::test]
