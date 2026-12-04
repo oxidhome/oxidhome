@@ -672,8 +672,13 @@ pub(super) async fn finalize_audit(
     // plugin's queue: `allow`, whatever status the handler chose for
     // its outcome (H5) — the outcome lives in the separate
     // `execution_outcome` / `domain_error` / `command_outcome` columns
-    // (F4). Everything else is classified by the transport status.
-    let decision = if domain_outcome.is_some() || status.is_success() {
+    // (F4). Everything else is classified by the transport status; a
+    // WebSocket upgrade (`101`, event tails and camera streams) was
+    // allowed.
+    let decision = if domain_outcome.is_some()
+        || status.is_success()
+        || status == StatusCode::SWITCHING_PROTOCOLS
+    {
         "allow"
     } else if status.is_server_error() {
         "error"

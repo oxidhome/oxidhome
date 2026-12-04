@@ -177,6 +177,14 @@ pub(crate) fn verify(
     {
         return Err(TicketError::Bad);
     }
+    // Lowercase hex only: one ticket has one spelling, so a spent
+    // stream ticket can't come back with its MAC's case changed.
+    if !mac_hex
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(TicketError::Bad);
+    }
     let expiry_ms: u64 = expiry_ms_str.parse().map_err(|_| TicketError::Bad)?;
     let expected = hmac_sha256(secret, payload.as_bytes());
     let mut supplied = [0u8; 16];
@@ -211,7 +219,7 @@ pub(crate) fn verify(
 // so `GET /api/v1/devices/{id}/stream/mse` takes the same ticket in
 // `?tk=`, minted by the bearer-gated `POST .../stream/session`. Same
 // format and MAC, with two fields bound instead of the plugin's:
-// `<expiry_ms>~<token_id>~<device_id>~<hmac_hex>`. The MAC is keyed by
+// `<expiry_ms>~<token_id>~<device_id>~<nonce>~<hmac_hex>`. The MAC is keyed by
 // a key derived from the secret for streams, so a plugin-UI ticket
 // never verifies as a stream ticket or the other way round. The token
 // id is what the stream re-authorizes against while it runs. A stream
@@ -239,7 +247,24 @@ pub(crate) fn issue_stream(
     device: &str,
     now: SystemTime,
 ) -> String {
-    issue(&stream_key(secret), token_id, device, now)
+    use rand::TryRng as _;
+    let mut nonce = [0u8; 8];
+    // A nonce keeps two tickets minted in the same millisecond apart
+    // (each opens one stream).
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut nonce)
+        .expect("system RNG must be available");
+    let nonce: String = nonce.iter().fold(String::new(), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    issue(
+        &stream_key(secret),
+        token_id,
+        &format!("{device}~{nonce}"),
+        now,
+    )
 }
 
 /// Verify a stream ticket. The caller checks the device against the
@@ -250,9 +275,13 @@ pub(crate) fn verify_stream(
     now: SystemTime,
 ) -> Result<StreamTicket, TicketError> {
     let t = verify(&stream_key(secret), raw, now)?;
+    let (device, _nonce) = t
+        .installation_uuid
+        .rsplit_once('~')
+        .ok_or(TicketError::Bad)?;
     Ok(StreamTicket {
         token_id: t.plugin_id,
-        device: t.installation_uuid,
+        device: device.to_owned(),
         expiry_ms: t.expiry_ms,
     })
 }
@@ -359,6 +388,15 @@ mod tests {
             Err(TicketError::Expired)
         );
 
+        // Two minted at once differ; a MAC in other case is refused.
+        assert_ne!(issue_stream(&secret(), "tok-1", "cam~1", now), t);
+        let shouted = format!("{}{}", &t[..t.len() - 32], t[t.len() - 32..].to_uppercase());
+        if shouted != t {
+            assert_eq!(
+                verify_stream(&secret(), &shouted, now),
+                Err(TicketError::Bad)
+            );
+        }
         let spent = SpentTickets::default();
         assert!(spent.spend(&t, decoded.expiry_ms, now));
         assert!(!spent.spend(&t, decoded.expiry_ms, now));

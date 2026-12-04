@@ -130,8 +130,8 @@ impl TokenStore {
         }
     }
 
-    /// Changes when a token is revoked or a role is updated or
-    /// deleted, so a long-lived stream can re-authorize right away
+    /// Changes when a token is revoked or a role is updated (a role
+    /// live tokens hold can't be deleted), so a long-lived stream can re-authorize right away
     /// instead of at its next periodic check.
     #[must_use]
     pub fn policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {

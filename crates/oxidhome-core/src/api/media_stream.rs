@@ -43,12 +43,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
-use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::extract::{Path, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, extract::FromRequestParts as _};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use tokio::sync::watch;
 
 use super::auth::{AuthState, actor_from_record, extract_bearer, require_token};
 use super::authz::Forbidden;
@@ -63,6 +64,11 @@ use crate::state::{AuditLog, DeviceRegistry, TokenStore};
 pub(crate) const RECHECK: Duration = Duration::from_mins(1);
 /// Longest a frame may take to go out before the stream is ended.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest the close frame may take to go out.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Largest message a client may send: it has nothing to say beyond
+/// control frames (at most 125 bytes).
+const MAX_CLIENT_MESSAGE: usize = 4 << 10;
 
 /// Why a stream can't start.
 #[derive(Debug)]
@@ -140,7 +146,12 @@ fn refusal(view: &PipelineView) -> Option<String> {
         MediaSource::Http(_) | MediaSource::Https(_) => Some(Codec::Mjpeg),
         _ => unsupported_video(&view.params),
     };
-    codec.map(|c| MuxError::UnsupportedVideo(c).to_string())
+    if let Some(c) = codec {
+        return Some(MuxError::UnsupportedVideo(c).to_string());
+    }
+    let playable = |c: Codec| matches!(c, Codec::H264 | Codec::H265 | Codec::Aac | Codec::Opus);
+    (!view.params.is_empty() && !view.params.iter().any(|p| playable(p.codec)))
+        .then(|| MuxError::NoTracks.to_string())
 }
 
 /// The pipeline of `device`, if it can be streamed.
@@ -205,9 +216,15 @@ struct SessionBody {
     expires_ms: u64,
 }
 
-#[derive(Deserialize)]
-pub(super) struct StreamQuery {
-    tk: Option<String>,
+/// The `tk` of a stream request's query, read without decoding (a
+/// ticket is plain ASCII) and refused when the query is longer than a
+/// ticket can be, before anything is allocated for it.
+fn ticket_of(query: Option<&str>) -> Result<Option<&str>, StreamError> {
+    let query = query.unwrap_or("");
+    if query.len() > ui_ticket::MAX_TICKET_LEN + "tk=".len() {
+        return Err(StreamError::TicketBad);
+    }
+    Ok(query.split('&').find_map(|p| p.strip_prefix("tk=")))
 }
 
 /// Route layer of the stream: a request with a bearer header (or with
@@ -234,15 +251,21 @@ pub(super) async fn bearer_or_ticket(
 pub(super) async fn get_stream_mse(
     State(state): State<ApiState>,
     Path(device): Path<String>,
-    Query(query): Query<StreamQuery>,
     req: Request,
 ) -> Result<Response, StreamError> {
     let (mut parts, _) = req.into_parts();
     // A request that isn't a WebSocket handshake is refused first
-    // (426), as on the event tail, and doesn't spend a ticket.
+    // (axum's 4xx), as on the event tail, and doesn't spend a ticket.
     let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
         .await
-        .map_err(StreamError::Upgrade)?;
+        .map_err(StreamError::Upgrade)?
+        // Clients send nothing but control frames.
+        .max_message_size(MAX_CLIENT_MESSAGE)
+        .max_frame_size(MAX_CLIENT_MESSAGE);
+    // Subscribed before the caller's roles are read, so a change after
+    // that read is seen by the stream.
+    let mut policy = state.engine.auth_tokens().policy_changes();
+    policy.borrow_and_update();
     let bearer_ctx = parts.extensions.get::<InvocationContext>().cloned();
     let (ctx, token_id) = match bearer_ctx {
         Some(ctx) => {
@@ -254,7 +277,7 @@ pub(super) async fn get_stream_mse(
                 .to_owned();
             (ctx, token_id)
         }
-        None => ticket_ctx(&state, &device, query.tk.as_deref()).await?,
+        None => ticket_ctx(&state, &device, ticket_of(parts.uri.query())?).await?,
     };
     let engine = &state.engine;
     let devices = engine.devices();
@@ -280,7 +303,7 @@ pub(super) async fn get_stream_mse(
         token_id,
         device,
     };
-    Ok(upgrade.on_upgrade(move |socket| session.run(socket, consumer, decision)))
+    Ok(upgrade.on_upgrade(move |socket| session.run(socket, consumer, decision, policy)))
 }
 
 /// Verify a stream ticket for `device`, spend it, and build the
@@ -398,20 +421,29 @@ impl End {
 }
 
 impl Session {
-    async fn run(self, mut socket: WebSocket, mut consumer: Consumer, decision: Decision) {
+    async fn run(
+        self,
+        mut socket: WebSocket,
+        mut consumer: Consumer,
+        decision: Decision,
+        policy: watch::Receiver<u64>,
+    ) {
         record(&self.audit, &self.ctx, &self.device, Some(&decision), None).await;
         let started = Instant::now();
-        let (end, detail) = self.stream(&mut socket, &mut consumer).await;
+        let (end, detail) = self.stream(&mut socket, &mut consumer, policy).await;
         // Detach before the close handshake: a lingering client
         // mustn't keep the pipeline wanted.
         drop(consumer);
-        let reason = detail.unwrap_or_else(|| end.reason.to_owned());
-        let _ = socket
-            .send(Message::Close(Some(CloseFrame {
+        // A client that stopped reading gets no close frame; others get
+        // one, but never wait long for it.
+        if end.code != End::SEND.code || end.reason != End::SEND.reason {
+            let reason = detail.unwrap_or_else(|| end.reason.to_owned());
+            let close = socket.send(Message::Close(Some(CloseFrame {
                 code: end.code,
                 reason: truncate(&reason, 120).into(),
-            })))
-            .await;
+            })));
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
+        }
         record(
             &self.audit,
             &self.ctx,
@@ -437,10 +469,19 @@ impl Session {
         &self,
         socket: &mut WebSocket,
         consumer: &mut Consumer,
+        mut policy: watch::Receiver<u64>,
     ) -> (End, Option<String>) {
         let mut recheck = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
-        let mut policy = self.tokens.policy_changes();
+        // Ticks missed during a slow send don't pile up into a burst
+        // of database reads.
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Checked once more as the stream starts: a revocation between
+        // the upgrade's check and here would otherwise wait for the
+        // next tick (a bearer's roles were read before the watch was).
         policy.borrow_and_update();
+        if !self.allowed().await {
+            return (End::REVOKED, None);
+        }
         let mut muxer: Option<Muxer> = None;
         loop {
             tokio::select! {
@@ -515,28 +556,13 @@ impl Session {
 fn start(params: &[crate::media::CodecParams]) -> Result<(Muxer, String, Vec<u8>), MuxError> {
     let muxer = Muxer::new(params)?;
     let init = muxer.init_segment()?;
-    let mut video = false;
-    let mut audio = false;
-    for p in params {
-        // Which kinds made it in, to tell an extra track from an
-        // unplayable one.
-        if matches!(p.codec, Codec::H264 | Codec::H265) {
-            video = true;
-        } else if matches!(p.codec, Codec::Aac | Codec::Opus) {
-            audio = true;
-        }
-    }
     let dropped: Vec<Dropped> = muxer
         .dropped()
         .iter()
-        .map(|&(track, codec)| Dropped {
+        .map(|&(track, codec, reason)| Dropped {
             track,
             codec: codec_name(codec),
-            reason: match codec {
-                Codec::H264 | Codec::H265 if video => "only the first video track is sent",
-                Codec::Aac | Codec::Opus if audio => "only the first audio track is sent",
-                _ => "browsers' MSE can't play this codec (no transcoding)",
-            },
+            reason,
         })
         .collect();
     let hello = serde_json::to_string(&Hello {
@@ -926,7 +952,6 @@ mod tests {
             .update_role("cam", br#"[{"actions":["blob.read"]}]"#)
             .unwrap();
         assert_eq!(close_code(&mut ws).await, close_code::POLICY);
-        let rows = f.warn_rows();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !f.warn_rows().iter().any(|r| {
                 r.execution_outcome
@@ -938,7 +963,6 @@ mod tests {
         })
         .await
         .expect("an end row");
-        drop(rows);
     }
 
     #[tokio::test]
@@ -968,6 +992,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unplayable_pipeline_is_refused_before_the_upgrade() {
+        let engine = Engine::new().expect("engine");
+        let mut media = MediaState::new(engine.media(), Arc::new(tokio::sync::Notify::new()));
+        let description = MediaPipeline {
+            source: MediaSource::PluginPipe(PluginPipeConfig {
+                tracks: vec![track(MediaCodec::Audio(AudioCodec::PcmAlaw))],
+            }),
+            steps: Vec::new(),
+            sinks: Vec::new(),
+            activation: ActivationPolicy::Always,
+            snapshot: None,
+        };
+        let plan = validate_pipeline(&description).unwrap();
+        media
+            .start("cam", description, plan, None, Clock::system())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = super::super::build_router(engine.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let member = engine.auth_tokens().create("t", &["member"]).unwrap();
+        assert_eq!(
+            post(
+                addr,
+                "/api/v1/devices/cam/stream/session",
+                &member.plaintext
+            )
+            .await
+            .0,
+            415
+        );
+    }
+
+    #[tokio::test]
     async fn the_first_viewer_starts_an_on_demand_pipeline() {
         use crate::host_impl::streaming_plugin::oxidhome::plugin::media::PipelineStatus;
         let f = Fixture::new(VideoCodec::H264, ActivationPolicy::OnDemand).await;
@@ -983,6 +1041,83 @@ mod tests {
         .await
         .expect("woken");
         drop(ws);
+    }
+
+    #[tokio::test]
+    async fn new_parameters_and_a_stop_close_the_stream() {
+        let mut f = Fixture::new(VideoCodec::H264, ActivationPolicy::Always).await;
+        f.feed_gop();
+        let member = f.token(&["member"]);
+        let mut ws = f.ws("", Some(&member.plaintext)).await.unwrap();
+        assert!(matches!(next(&mut ws).await, WsMessage::Text(_)));
+        // A 320x240 SPS: the init segment is stale.
+        let other: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x0b, 0xd9, 0x01, 0x41, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x01, 0x40, 0xf1, 0x42, 0xa4, 0x80,
+        ];
+        f.feed(0, 9000, true, &annex_b(&[other, PPS, IDR]));
+        assert_eq!(close_code(&mut ws).await, close_code::RESTART);
+
+        let mut ws = f.ws("", Some(&member.plaintext)).await.unwrap();
+        assert!(matches!(next(&mut ws).await, WsMessage::Text(_)));
+        assert!(f.media.stop("cam"));
+        assert_eq!(close_code(&mut ws).await, close_code::NORMAL);
+    }
+
+    #[tokio::test]
+    async fn a_plain_request_is_refused_without_spending_the_ticket() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let f = Fixture::new(VideoCodec::H264, ActivationPolicy::Always).await;
+        let member = f.token(&["member"]);
+        let (_, body) = f.session(&member.plaintext).await;
+        let url = body["url"].as_str().unwrap().to_owned();
+        let mut s = tokio::net::TcpStream::connect(f.addr).await.unwrap();
+        s.write_all(
+            format!("GET {url} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let head = String::from_utf8_lossy(&out);
+        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        let query = &url[url.find('?').unwrap()..];
+        assert!(f.ws(query, None).await.is_ok());
+        // A query longer than any ticket is refused outright.
+        let long = format!("?tk={}", "a".repeat(ui_ticket::MAX_TICKET_LEN + 1));
+        assert_eq!(status(f.ws(&long, None).await.unwrap_err()), 400);
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_is_audited_as_allowed() {
+        let f = Fixture::new(VideoCodec::H264, ActivationPolicy::Always).await;
+        let member = f.token(&["member"]);
+        let _ws = f.ws("", Some(&member.plaintext)).await.unwrap();
+        let rows = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = f
+                    .engine
+                    .audit_log()
+                    .query(
+                        &AuditQuery {
+                            path: Some("/api/v1/devices/cam/stream/mse".into()),
+                            ..Default::default()
+                        },
+                        10,
+                    )
+                    .unwrap();
+                if rows.iter().any(|r| r.decision != "pending") {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a finalized row");
+        assert!(
+            rows.iter()
+                .any(|r| r.status == 101 && r.decision == "allow")
+        );
     }
 
     #[tokio::test]

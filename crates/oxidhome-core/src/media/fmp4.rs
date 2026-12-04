@@ -15,10 +15,13 @@
 //!
 //! Timing: a sample's duration is the gap to the next unit of its
 //! track, so each unit goes out when the next one arrives (one frame of
-//! latency). Decode times are the running sum of durations from the
-//! first unit, so they never go backwards even if the source's
+//! latency). Each track's decode times are the running sum of its
+//! durations from 0, so they never go backwards even if the source's
 //! timestamps do; a gap that isn't positive takes the previous
-//! duration. Units have no separate decode time (the hub carries one
+//! duration. Tracks don't share a clock origin (RTP tracks start at
+//! independent random timestamps, and RTCP isn't read), so every track
+//! starts at 0 with its first unit; the hub's group cache starts all of
+//! them at the same keyframe, so they start together. Units have no separate decode time (the hub carries one
 //! timestamp), so B-frames aren't reordered: cameras don't send them.
 
 use bytes::Bytes;
@@ -112,11 +115,8 @@ struct Track {
 #[derive(Debug)]
 pub struct Muxer {
     tracks: Vec<Track>,
-    dropped: Vec<(u8, Codec)>,
+    dropped: Vec<(u8, Codec, &'static str)>,
     sequence: u32,
-    /// The first unit's time: `(pts, clock rate)`. Every track's decode
-    /// times start from it, so tracks stay in sync.
-    origin: Option<(u64, u32)>,
 }
 
 impl Muxer {
@@ -135,16 +135,31 @@ impl Muxer {
         let (mut video, mut audio) = (false, false);
         for (i, p) in params.iter().enumerate() {
             let Ok(source) = u8::try_from(i) else { break };
-            let take = match p.codec {
-                Codec::H264 | Codec::H265 => !std::mem::replace(&mut video, true),
-                Codec::Aac | Codec::Opus => !std::mem::replace(&mut audio, true),
-                _ => false,
+            let skip = match p.codec {
+                Codec::H264 | Codec::H265 if video => Some("only the first video track is sent"),
+                Codec::Aac | Codec::Opus if audio => Some("only the first audio track is sent"),
+                Codec::H264 | Codec::H265 | Codec::Aac | Codec::Opus => None,
+                _ => Some("browsers' MSE can't play this codec (no transcoding)"),
             };
-            if !take {
-                dropped.push((source, p.codec));
+            if let Some(why) = skip {
+                dropped.push((source, p.codec, why));
                 continue;
             }
-            let (entry, codec_string, dimensions) = sample_entry(source, p)?;
+            let (entry, codec_string, dimensions) = match sample_entry(source, p) {
+                Ok(e) => e,
+                // Video without its picture isn't what a viewer asked
+                // for; audio that can't be described is left out.
+                Err(MuxError::Incomplete { why, .. }) if !p.codec.is_video() => {
+                    dropped.push((source, p.codec, why));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if p.codec.is_video() {
+                video = true;
+            } else {
+                audio = true;
+            }
             tracks.push(Track {
                 source,
                 id: u32::try_from(tracks.len()).unwrap_or(0) + 1,
@@ -164,13 +179,12 @@ impl Muxer {
             tracks,
             dropped,
             sequence: 0,
-            origin: None,
         })
     }
 
-    /// The tracks left out: `(hub track, codec)`.
+    /// The tracks left out: `(hub track, codec, why)`.
     #[must_use]
-    pub fn dropped(&self) -> &[(u8, Codec)] {
+    pub fn dropped(&self) -> &[(u8, Codec, &'static str)] {
         &self.dropped
     }
 
@@ -250,15 +264,10 @@ impl Muxer {
         let Some(t) = self.tracks.iter().position(|t| t.source == unit.track) else {
             return Ok(None);
         };
-        let clock = self.tracks[t].params.clock_rate.max(1);
-        let origin = *self.origin.get_or_insert((unit.pts, clock));
         let track = &mut self.tracks[t];
         let Some(held) = track.held.replace(unit) else {
-            // The track's first unit: its decode time is its offset
-            // from the stream's first unit.
-            let start = scale(origin.0, origin.1, clock);
-            let pts = track.held.as_ref().map_or(0, |u| u.pts);
-            track.next_time = Some(pts.saturating_sub(start));
+            // The track's first unit starts its decode time at 0.
+            track.next_time = Some(0);
             return Ok(None);
         };
         let next_pts = track.held.as_ref().map_or(held.pts, |u| u.pts);
@@ -273,12 +282,6 @@ impl Muxer {
         self.sequence = self.sequence.wrapping_add(1);
         fragment(self.sequence, id, time, duration, &held).map(Some)
     }
-}
-
-/// `pts` in `from` Hz, in `to` Hz.
-fn scale(pts: u64, from: u32, to: u32) -> u64 {
-    let v = u128::from(pts) * u128::from(to) / u128::from(from.max(1));
-    u64::try_from(v).unwrap_or(u64::MAX)
 }
 
 /// A first guess at a sample's duration, before two units gave one:
@@ -448,6 +451,14 @@ fn hevc(p: &CodecParams, incomplete: impl Fn(&'static str) -> MuxError) -> Resul
         .iter()
         .find(|s| ty(s) == Some(33))
         .ok_or_else(|| incomplete("no H.265 sequence parameter set yet"))?;
+    for (t, what) in [
+        (32, "no H.265 video parameter set yet"),
+        (34, "no H.265 picture parameter set yet"),
+    ] {
+        if !p.parameter_sets.iter().any(|s| ty(s) == Some(t)) {
+            return Err(incomplete(what));
+        }
+    }
     let info =
         h265_sps(sps).ok_or_else(|| incomplete("unreadable H.265 sequence parameter set"))?;
     let mut hvcc = mp4::Hvcc::new();
@@ -489,23 +500,32 @@ fn hevc(p: &CodecParams, incomplete: impl Fn(&'static str) -> MuxError) -> Resul
 
 /// An AAC track's sample entry.
 fn aac(p: &CodecParams, incomplete: impl Fn(&'static str) -> MuxError) -> Result<Entry, MuxError> {
-    let rate = p
-        .sample_rate
-        .ok_or_else(|| incomplete("AAC sample rate unknown"))?;
-    let channels = p
-        .channels
-        .ok_or_else(|| incomplete("AAC channel count unknown"))?;
-    // An AudioSpecificConfig the source supplied wins; else one
-    // for AAC-LC (what cameras send) from the rate and channels.
-    let (profile, raw) = match p.parameter_sets.first() {
-        Some(asc) if !asc.is_empty() => (asc[0] >> 3, asc.to_vec()),
-        _ => (2, Vec::new()),
+    let rate = p.sample_rate.unwrap_or(p.clock_rate);
+    // An SDP `rtpmap` leaves the count out for mono (RFC 4566).
+    let channels = p.channels.unwrap_or(1);
+    // `channelConfiguration` (ISO 14496-3): 1-6 as is, 8 is 7; no code
+    // for 7.
+    let chan_conf = match channels {
+        1..=6 => channels,
+        8 => 7,
+        _ => return Err(incomplete("AAC channel count has no channel configuration")),
     };
     let freq_index = AAC_RATES
         .iter()
         .position(|r| *r == rate)
-        .and_then(|i| u8::try_from(i).ok())
-        .ok_or_else(|| incomplete("AAC sample rate isn't a standard one"))?;
+        .and_then(|i| u8::try_from(i).ok());
+    // An AudioSpecificConfig the source supplied (2 bytes at least)
+    // wins; else one for AAC-LC (what cameras send) from the rate and
+    // channels. The object type in the codec string is its first 5
+    // bits (31 escapes to a longer one: say LC's 2 then).
+    let (profile, raw) = match p.parameter_sets.first() {
+        Some(asc) if asc.len() >= 2 && asc[0] >> 3 != 31 => (asc[0] >> 3, asc.to_vec()),
+        _ => (2, Vec::new()),
+    };
+    if raw.is_empty() && freq_index.is_none() {
+        return Err(incomplete("AAC sample rate isn't a standard one"));
+    }
+    let freq_index = freq_index.unwrap_or(0);
     let entry = mp4::Mp4a {
         audio: audio(channels, rate),
         esds: mp4::Esds {
@@ -526,7 +546,7 @@ fn aac(p: &CodecParams, incomplete: impl Fn(&'static str) -> MuxError) -> Result
                     dec_specific: Some(mp4::esds::DecoderSpecific {
                         profile,
                         freq_index,
-                        chan_conf: channels,
+                        chan_conf,
                         raw,
                     }),
                 },
@@ -542,8 +562,8 @@ fn aac(p: &CodecParams, incomplete: impl Fn(&'static str) -> MuxError) -> Result
 /// An Opus track's sample entry.
 fn opus(p: &CodecParams, incomplete: impl Fn(&'static str) -> MuxError) -> Result<Entry, MuxError> {
     let channels = p.channels.unwrap_or(2);
-    if channels > 2 {
-        return Err(incomplete("Opus with more than two channels"));
+    if !(1..=2).contains(&channels) {
+        return Err(incomplete("Opus needs one or two channels"));
     }
     let entry = mp4::Opus {
         audio: audio(channels, 48_000),
@@ -640,11 +660,18 @@ fn h265_sps(nal: &[u8]) -> Option<H265Sps> {
     use h264_reader::rbsp::{BitRead as _, BitReader, decode_nal};
     // `decode_nal` drops one header byte and the emulation prevention
     // bytes; start it on the second header byte.
-    let rbsp = decode_nal(nal.get(1..)?).ok()?;
+    if nal.len() < 3 {
+        return None;
+    }
+    let rbsp = decode_nal(&nal[1..]).ok()?;
     let mut r = BitReader::new(&*rbsp);
     let _vps_id: u8 = r.read::<4, u8>("vps_id").ok()?;
     let max_sub_layers_minus1: u8 = r.read::<3, u8>("max_sub_layers_minus1").ok()?;
     let temporal_id_nesting = r.read_bit("temporal_id_nesting").ok()?;
+    // 0-6; `hvcC` has three bits for the layer count.
+    if max_sub_layers_minus1 > 6 {
+        return None;
+    }
     let profile_space: u8 = r.read::<2, u8>("profile_space").ok()?;
     let tier = r.read_bit("tier").ok()?;
     let profile_idc: u8 = r.read::<5, u8>("profile_idc").ok()?;
@@ -695,11 +722,15 @@ fn h265_sps(nal: &[u8]) -> Option<H265Sps> {
         let right = r.read_ue("right").ok()?;
         let top = r.read_ue("top").ok()?;
         let bottom = r.read_ue("bottom").ok()?;
-        width = width.checked_sub(sub_w * left.checked_add(right)?)?;
-        height = height.checked_sub(sub_h * top.checked_add(bottom)?)?;
+        width = width.checked_sub(left.checked_add(right)?.checked_mul(sub_w)?)?;
+        height = height.checked_sub(top.checked_add(bottom)?.checked_mul(sub_h)?)?;
     }
     let bit_depth_luma_minus8 = r.read_ue("bit_depth_luma").ok()?;
     let bit_depth_chroma_minus8 = r.read_ue("bit_depth_chroma").ok()?;
+    // What `hvcC`'s bit fields can hold (2 and 3 bits).
+    if chroma_format_idc > 3 || bit_depth_luma_minus8 > 7 || bit_depth_chroma_minus8 > 7 {
+        return None;
+    }
     Some(H265Sps {
         profile_space,
         tier,
@@ -870,10 +901,10 @@ mod tests {
     }
 
     #[test]
-    fn tracks_start_at_their_offset_from_the_first_unit() {
+    fn every_track_starts_at_zero() {
         let mut m = Muxer::new(&[h264(), audio(Codec::Aac, 8_000)]).unwrap();
         let mut stream = Vec::new();
-        // Audio starts 0.5 s after the video keyframe.
+        // RTP tracks start at unrelated timestamps.
         for u in [
             unit(0, 90_000, true, b"v0"),
             unit(1, 12_000, true, b"a0"),
@@ -884,7 +915,7 @@ mod tests {
             }
         }
         let frags = parse_fragments(&stream);
-        assert_eq!((frags[0].0, frags[0].1), (2, 4_000));
+        assert_eq!((frags[0].0, frags[0].1, frags[0].2), (2, 0, 1024));
     }
 
     #[test]
@@ -898,7 +929,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             m.dropped(),
-            [(1, Codec::PcmMulaw), (3, Codec::Opus)],
+            [
+                (
+                    1,
+                    Codec::PcmMulaw,
+                    "browsers' MSE can't play this codec (no transcoding)"
+                ),
+                (3, Codec::Opus, "only the first audio track is sent")
+            ],
             "G.711 isn't playable, and only the first playable audio track goes"
         );
         assert_eq!(m.mime(), "video/mp4; codecs=\"avc1.42c00a,mp4a.40.2\"");
@@ -931,10 +969,58 @@ mod tests {
             Muxer::new(&[bare]).unwrap_err(),
             MuxError::Incomplete { track: 0, .. }
         ));
+        // Audio that can't be described is dropped, not the stream.
+        let odd_rate = audio(Codec::Aac, 9_000);
+        assert_eq!(
+            Muxer::new(std::slice::from_ref(&odd_rate)).unwrap_err(),
+            MuxError::NoTracks
+        );
+        let m = Muxer::new(&[h264(), odd_rate.clone()]).unwrap();
+        assert_eq!(
+            m.dropped(),
+            [(1, Codec::Aac, "AAC sample rate isn't a standard one")]
+        );
+        // Then the next playable audio track is taken.
+        let m = Muxer::new(&[h264(), odd_rate, audio(Codec::Opus, 48_000)]).unwrap();
+        assert_eq!(m.mime(), "video/mp4; codecs=\"avc1.42c00a,opus\"");
+        // A source's AudioSpecificConfig is used as is (HE-AAC, 9 kHz
+        // explicit rate: no table index needed).
+        let he = CodecParams {
+            parameter_sets: vec![Bytes::from_static(&[0x2f, 0x80, 0x11, 0x94])],
+            ..audio(Codec::Aac, 9_000)
+        };
+        assert_eq!(
+            Muxer::new(&[he]).unwrap().mime(),
+            "audio/mp4; codecs=\"mp4a.40.5\""
+        );
+        let seven = CodecParams {
+            channels: Some(7),
+            ..audio(Codec::Aac, 8_000)
+        };
+        assert_eq!(Muxer::new(&[seven]).unwrap_err(), MuxError::NoTracks);
+        // H.265 needs its VPS, SPS and PPS.
+        let no_pps = CodecParams {
+            codec: Codec::H265,
+            parameter_sets: vec![
+                Bytes::from_static(&[0x40, 0x01, 0x0c]),
+                Bytes::from_static(H265_SPS),
+            ],
+            ..h264()
+        };
         assert!(matches!(
-            Muxer::new(&[audio(Codec::Aac, 9_000)]).unwrap_err(),
+            Muxer::new(&[no_pps]).unwrap_err(),
             MuxError::Incomplete { track: 0, .. }
         ));
+    }
+
+    #[test]
+    fn malformed_h265_sps_is_refused_not_panicked_on() {
+        assert!(h265_sps(&[0x42]).is_none());
+        assert!(h265_sps(&[0x42, 0x01]).is_none());
+        // max_sub_layers_minus1 = 7.
+        let mut seven = H265_SPS.to_vec();
+        seven[2] = 0x0f;
+        assert!(h265_sps(&seven).is_none());
     }
 
     #[test]
