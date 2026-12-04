@@ -12,7 +12,7 @@
 //!   [`crate::native_policy`] helpers.
 //! - `ingest`: parsing what a plugin writes into a pipe, and the RTP
 //!   packets of an RTSP source.
-//! - `source`: network sources the host opens itself (RTSP).
+//! - `source`: network sources the host opens itself (RTSP, MJPEG over HTTP).
 //! - [`pipeline`]: running pipelines, the per-pipeline task, the
 //!   ceilings, and the engine-wide [`MediaRegistry`].
 //!
