@@ -15,7 +15,13 @@
 //! - [`MediaSource::Rtsp`]: the host connects to the camera itself, under
 //!   the instance's `[capabilities] network` rules (a `tcp` rule for the
 //!   camera's address and port), with the credentials the endpoint's
-//!   [`CredentialRef`] names in the instance config.
+//!   [`CredentialRef`] names in the instance config; or
+//! - [`MediaSource::Http`] / [`MediaSource::Https`]: the same for an
+//!   MJPEG camera (a `multipart/x-mixed-replace` stream of JPEGs, demuxed
+//!   as `multipart-jpeg` if at all), with a `tcp` rule for `http` and an
+//!   `https` rule for `https`, and basic or digest auth when the camera
+//!   asks for it (`401`) from its own origin. A LAN camera's self-signed
+//!   certificate is pinned on first use under the device id.
 //!
 //! Consumers read access units.
 //!

@@ -33,7 +33,7 @@ use retina::client::{
 };
 use retina::codec::{ParametersRef, VideoParametersCodec};
 
-use super::{CONNECT_TIMEOUT, FRAME_TIMEOUT, NetworkSource};
+use super::{CONNECT_TIMEOUT, NetworkSource};
 use crate::media::hub::{Codec, Hub};
 use crate::media::ingest::TrackIngest;
 use crate::media::validate::{CLOCK_RATE_RANGE, Framing, TrackPlan};
@@ -73,13 +73,14 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<std::convert::Infal
             .await
             .map_err(|_| format!("rtsp: no go-ahead within {CONNECT_TIMEOUT:?}"))??;
     hub.set_tracks(tracks.iter().map(|t| t.ingest.params().clone()).collect());
-    let mut deadline = started + FRAME_TIMEOUT;
+    let frame_timeout = source.frame_timeout;
+    let mut deadline = started + frame_timeout;
     let mut units = Vec::new();
     loop {
         // Checked before each read too: a server whose packets never make
         // a unit keeps the stream ready, and a timer polled after a ready
         // read would never fire.
-        let stalled = || format!("rtsp: no media for {FRAME_TIMEOUT:?}");
+        let stalled = || format!("rtsp: no media for {frame_timeout:?}");
         if tokio::time::Instant::now() >= deadline {
             return Err(stalled());
         }
@@ -101,7 +102,7 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<std::convert::Infal
             hub.set_params(track.index, params);
         }
         if !units.is_empty() {
-            deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
+            deadline = tokio::time::Instant::now() + frame_timeout;
         }
         for unit in units.drain(..) {
             hub.publish(&unit);
@@ -344,7 +345,11 @@ mod tests {
             },
             SourceEnv {
                 policy: Arc::new(policy),
+                tls: Arc::new(crate::runtime::network::TlsClient::new(Arc::new(
+                    crate::state::TlsPinStore::detached(),
+                ))),
                 config: Arc::new(config),
+                device: "dev-0123456789abcdef".into(),
             },
         )
     }

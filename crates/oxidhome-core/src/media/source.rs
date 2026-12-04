@@ -3,9 +3,10 @@
 //!
 //! - **Addresses.** The host resolves the endpoint's host itself, checks
 //!   every address against the instance's granted `[capabilities]
-//!   network` rules (`tcp` / `any` for `rtsp`), and connects to the
-//!   address it checked; a refusal is audited. The same rules and checks
-//!   as a `wasi:sockets` connect ([`crate::runtime::network`]).
+//!   network` rules (`tcp` / `any` for `rtsp` and `http`, `https` /
+//!   `any` for `https`), and connects to the address it checked; a
+//!   refusal is audited. The same rules and checks as a `wasi:sockets`
+//!   connect or a `wasi:http` request ([`crate::runtime::network`]).
 //! - **Credentials.** A `credential-ref` names two config keys; the host
 //!   reads them when it connects and keeps them only in the source.
 //! - **Ceilings.** [`CONNECT_TIMEOUT`] from the lookup to the server's
@@ -17,8 +18,14 @@
 //! - [`rtsp`]: `media-source::rtsp`, RTSP over TCP (interleaved RTP) with
 //!   retina; the RTP packets go through the host's own depacketizer
 //!   ([`super::ingest`]), as on an `rtp` pipe.
+//! - [`mjpeg`]: `media-source::http` / `https`, a
+//!   `multipart/x-mixed-replace` JPEG stream over the `wasi:http`
+//!   client's connections; each JPEG is a unit of one MJPEG track.
 
+mod mjpeg;
 mod rtsp;
+#[cfg(test)]
+pub(crate) mod test_http;
 #[cfg(test)]
 pub(crate) mod test_rtsp;
 
@@ -32,7 +39,7 @@ use oxidhome_manifest::InstanceConfig;
 use super::hub::Hub;
 use super::validate::{NetworkPlan, Scheme};
 use crate::host_impl::streaming_plugin::oxidhome::plugin::media as wit;
-use crate::runtime::network::NetworkPolicy;
+use crate::runtime::network::{NetworkPolicy, TlsClient};
 
 /// Longest the host takes to connect a source: the name lookup, the TCP
 /// connect, and the protocol exchange up to the server's go-ahead.
@@ -47,9 +54,13 @@ const MAX_REASON_LEN: usize = 512;
 /// What a network source needs from the instance that runs it.
 pub(crate) struct SourceEnv {
     pub(crate) policy: Arc<NetworkPolicy>,
+    /// The instance's TLS client, with its pins (`https`).
+    pub(crate) tls: Arc<TlsClient>,
     /// The instance's configuration, where the credentials are read when
     /// the source connects.
     pub(crate) config: Arc<InstanceConfig>,
+    /// The device the pipeline is for: an `https` source's TLS pin key.
+    pub(crate) device: String,
 }
 
 /// A network source of one pipeline.
@@ -58,6 +69,8 @@ pub(crate) struct NetworkSource {
     env: SourceEnv,
     /// RTSP sessions of this source the server may still run.
     group: Arc<retina::client::SessionGroup>,
+    /// [`FRAME_TIMEOUT`], shorter in tests.
+    frame_timeout: Duration,
 }
 
 impl std::fmt::Debug for NetworkSource {
@@ -67,6 +80,7 @@ impl std::fmt::Debug for NetworkSource {
             .field("scheme", &self.plan.scheme)
             .field("host", &self.plan.endpoint.host)
             .field("port", &self.plan.endpoint.port)
+            .field("device", &self.env.device)
             .finish_non_exhaustive()
     }
 }
@@ -77,6 +91,7 @@ impl NetworkSource {
             plan,
             env,
             group: Arc::default(),
+            frame_timeout: FRAME_TIMEOUT,
         }
     }
 
@@ -90,6 +105,7 @@ impl NetworkSource {
     pub(crate) async fn run(&self, hub: &Hub) -> String {
         let why = match self.plan.scheme {
             Scheme::Rtsp => rtsp::run(self, hub).await,
+            Scheme::Http | Scheme::Https => mjpeg::run(self, hub).await,
         };
         // Server text lands in the reason, and a server may echo what it
         // was sent: no secret, credential or `Basic` token of it stays.

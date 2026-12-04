@@ -646,6 +646,12 @@ impl PluginState {
         self
     }
 
+    /// The TLS client (and pins) of the instance's `https://` requests,
+    /// which its `https` media sources share.
+    pub(crate) fn tls_client(&self) -> Arc<super::network::TlsClient> {
+        Arc::clone(self.http_hooks.tls())
+    }
+
     /// Phase 9: run media pipelines under the engine's registry (its
     /// host-wide ceiling, and consumers looking pipelines up by device).
     #[must_use]

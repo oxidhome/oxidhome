@@ -43,7 +43,10 @@ mod tls;
 
 pub use discovery::DiscoverySocket;
 pub(crate) use dns::DnsOverrides;
-pub(crate) use http::{FIELD_SIZE_LIMIT, HttpHooks};
+pub(crate) use http::{
+    FIELD_SIZE_LIMIT, Http1Connection, HttpHooks, check_response_head, hyper_error,
+    open as open_http,
+};
 pub(crate) use policy::{Denial, NetworkPolicy, Use, covers as rule_covers};
 pub(crate) use sockets::address_check;
 pub(crate) use tls::TlsClient;
