@@ -814,7 +814,7 @@ interface media {
     path: string,
     /// Credentials the host applies: RTSP basic or digest auth, as the
     /// server asks; HTTP basic auth, sent with every request to the
-    /// endpoint's own origin (never after a redirect elsewhere).
+    /// endpoint's own origin until a redirect leaves it.
     credential: option<credential-ref>,
   }
 

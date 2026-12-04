@@ -13,8 +13,8 @@
 //!   another scheme, or to a URL with userinfo. The credentials and the
 //!   device's pin go to the endpoint's own origin only.
 //! - **Auth.** Basic, sent with each request to the endpoint's origin
-//!   when the endpoint names credentials (read at connect time). No
-//!   digest.
+//!   when the endpoint names credentials (read at connect time), until a
+//!   redirect leaves that origin. No digest.
 //! - **Parts.** Each part's body is at most [`MAX_PART_BYTES`] (by its
 //!   `Content-Length` or, without one, up to the next boundary, so such
 //!   a part is published when the next one starts), and its
@@ -206,7 +206,7 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
         port: endpoint.port.unwrap_or(if tls { 443 } else { 80 }),
         path: endpoint.path.clone(),
     };
-    let auth = source
+    let mut auth = source
         .credentials()?
         .map(|(user, password)| {
             let token =
@@ -229,6 +229,11 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
     let mut followed = 0;
     loop {
         let at_home = target.same_origin(&home);
+        // Once a redirect left the origin, never again: a server there
+        // could send the request back to any path of the camera.
+        if !at_home {
+            auth = None;
+        }
         let exchange = request(
             source,
             &target,
@@ -972,6 +977,35 @@ mod tests {
         take(&away, 1).await.unwrap();
         assert!(hop.requests()[0].contains("authorization: Basic"));
         assert!(!target.requests()[0].contains("authorization"));
+        // Nor when the other origin sends it back.
+        let away_to = Arc::new(std::sync::OnceLock::<String>::new());
+        let to = Arc::clone(&away_to);
+        let home = Server::start(move |request| {
+            if request.starts_with("GET /back ") {
+                Reply::open(stream(1, true))
+            } else {
+                Reply::redirect(to.get().unwrap())
+            }
+        })
+        .await;
+        let back = format!("http://127.0.0.1:{}/back", home.addr.port());
+        let bounce = Server::start(move |_| Reply::redirect(&back)).await;
+        away_to
+            .set(format!("http://127.0.0.1:{}/", bounce.addr.port()))
+            .unwrap();
+        let there = source(&Options {
+            scheme: Scheme::Http,
+            rules: vec!["tcp://127.0.0.1:*".into()],
+            host: "127.0.0.1",
+            port: home.addr.port(),
+            dns: &[],
+            credential: true,
+        });
+        take(&there, 1).await.unwrap();
+        let requests = home.requests();
+        assert!(requests[0].contains("authorization: Basic"), "{requests:?}");
+        assert!(requests[1].starts_with("GET /back "), "{requests:?}");
+        assert!(!requests[1].contains("authorization"), "{requests:?}");
     }
 
     #[tokio::test]
