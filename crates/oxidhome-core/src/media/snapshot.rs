@@ -10,7 +10,7 @@
 //!    marker and is at most 4 MiB.
 //! 2. **MJPEG video**: the last JPEG the hub cached, as is.
 //! 3. **H.264 / H.265 video**: the last keyframe (IDR / IRAP) the hub
-//!    cached, as a one-frame fMP4 ([`fmp4::keyframe`]) with its parameter
+//!    cached, as a one-frame fMP4 (`fmp4::keyframe`) with its parameter
 //!    sets. A JPEG of it would need a decoder this host doesn't have:
 //!    asking for one only is [`SnapshotError::NotAcceptable`].
 //!
