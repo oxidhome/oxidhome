@@ -800,6 +800,8 @@ pub(super) async fn call(
                 request.arguments,
                 cancelled,
                 BytesGate::deferred(&invocation, &engine),
+                // stdio callers hold no token: nothing to re-check.
+                crate::api::reauth::Reauth::of(engine.auth_tokens(), &invocation),
             )
             .await
         }
@@ -1966,6 +1968,7 @@ async fn events_subscribe_call(
     arguments: Option<serde_json::Map<String, JsonValue>>,
     mut cancelled: CancelSignal,
     gate: BytesGate,
+    mut reauth: Option<crate::api::reauth::Reauth>,
 ) -> ToolOutcome {
     let args_value = arguments.map_or(JsonValue::Object(serde_json::Map::new()), JsonValue::Object);
     let args: EventsSubscribeArgs = match serde_json::from_value(args_value) {
@@ -2177,6 +2180,19 @@ async fn events_subscribe_call(
         // the deadline — burning the caller's wait budget.
         // Loop until either the requery returns rows or the
         // deadline actually elapses.
+        // The wait re-checks `event.read` like the event tails
+        // (`crate::api::reauth`): once as it starts, since the
+        // caller's roles were read before the watch was made, then
+        // on every policy change. A refusal returns no batch.
+        let may_read =
+            |ctx: &InvocationContext| authorize(ctx, Action::EventRead, &Resource::events()).allow;
+        if let Some(r) = reauth.as_mut()
+            && !r.allowed(may_read).await
+        {
+            return ToolOutcome::Denied {
+                required: "event.read",
+            };
+        }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         let mut rows = Vec::new();
         while tokio::time::Instant::now() < deadline {
@@ -2189,6 +2205,21 @@ async fn events_subscribe_call(
             let woken = tokio::select! {
                 biased;
                 () = &mut cancelled => false,
+                () = async {
+                    match reauth.as_mut() {
+                        Some(r) => r.due().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(r) = reauth.as_mut()
+                        && !r.allowed(may_read).await
+                    {
+                        return ToolOutcome::Denied {
+                            required: "event.read",
+                        };
+                    }
+                    continue;
+                }
                 msg = subscription.receiver.recv() => msg.is_some(),
                 () = &mut sleep => false,
             };

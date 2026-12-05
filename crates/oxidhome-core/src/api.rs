@@ -23,6 +23,7 @@ pub mod mcp;
 mod media_stream;
 pub mod network_admin;
 pub mod offline;
+mod reauth;
 pub(crate) mod server;
 pub mod token_admin;
 mod ui_ticket;

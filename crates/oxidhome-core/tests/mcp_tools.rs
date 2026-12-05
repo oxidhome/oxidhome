@@ -3199,6 +3199,67 @@ async fn events_subscribe_wakes_on_live_event() {
     assert_eq!(events[0]["topic"], "sub.live.wake");
 }
 
+/// A wait that a policy change interrupts: `revoke` revokes the
+/// caller's token, otherwise another token is revoked. Then an
+/// event is published, so a caller that kept its wait would get it.
+async fn events_subscribe_across_a_revocation(revoke: bool) -> Value {
+    let engine = oxidhome_core::Engine::new().expect("engine");
+    let tokens = engine.auth_tokens();
+    let caller = tokens.mint("caller", &["event.read"]).expect("caller");
+    let other = tokens.mint("other", &["event.read"]).expect("other");
+    let router = build_router(engine.clone());
+    let (router, session) = handshake(router, &caller.plaintext).await;
+
+    let publisher_engine = engine.clone();
+    let revoked = if revoke { caller.id.clone() } else { other.id };
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            publisher_engine
+                .auth_tokens()
+                .revoke(&revoked)
+                .expect("revoke")
+        );
+        inject_event(&publisher_engine, "sub.reauth");
+    });
+
+    let start = std::time::Instant::now();
+    let response = call(
+        &router,
+        &caller.plaintext,
+        &session,
+        "tools/call",
+        json!({"name": "events.subscribe", "arguments": {"after_id": 0, "timeout_ms": 5_000}}),
+    )
+    .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "the wait must end well before the timeout; took {:?}",
+        start.elapsed(),
+    );
+    response
+}
+
+/// Revoking the caller's token during the wait ends it with the
+/// tool's permission error and no batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_subscribe_ends_when_its_token_is_revoked() {
+    let response = events_subscribe_across_a_revocation(true).await;
+    assert_eq!(response["error"]["code"], -32001, "{response}");
+    assert!(response.get("result").is_none(), "no batch: {response}");
+}
+
+/// Another token's revocation doesn't end the wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_subscribe_survives_an_unrelated_revocation() {
+    let response = events_subscribe_across_a_revocation(false).await;
+    let events = response["result"]["structuredContent"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("events array: {response}"));
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["topic"], "sub.reauth");
+}
+
 /// 14.3-last: after the wait budget expires with no matching
 /// event, the tool returns an empty batch. Client polls again
 /// with the same cursor.
