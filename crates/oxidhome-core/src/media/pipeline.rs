@@ -199,8 +199,9 @@ pub struct Pipeline {
     /// The source the host opens, run by the pipeline's task.
     source: Option<NetworkSource>,
     /// The camera's own snapshot URL (`snapshot-source::http` /
-    /// `https`), fetched per snapshot read.
-    pub(super) snapshot: Option<Arc<NetworkSource>>,
+    /// `https`), fetched per snapshot read, at most
+    /// [`MAX_CONSUMERS`](super::hub::MAX_CONSUMERS) at once.
+    pub(super) snapshot: Option<Arc<(NetworkSource, Semaphore)>>,
     clock: Clock,
 }
 
@@ -589,7 +590,8 @@ impl MediaState {
             done: watch::Sender::new(false),
             active: AtomicBool::new(false),
             source,
-            snapshot: snapshot.map(Arc::new),
+            snapshot: snapshot
+                .map(|source| Arc::new((source, Semaphore::new(super::hub::MAX_CONSUMERS)))),
             clock: clock.clone(),
         });
         // An `always` source is wanted from the start; an `on-demand`
