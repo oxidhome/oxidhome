@@ -335,6 +335,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_url_fetches_are_bounded() {
+        use crate::media::hub::MAX_CONSUMERS;
+        use crate::media::snapshot::{Accept, SnapshotError};
+        // A camera that answers the head, then never the body.
+        let server = Server::start(|_| {
+            Reply::open(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n".to_vec())
+        })
+        .await;
+        let f = Fixture::new(VideoCodec::H264, Some(url_source(&server, true))).await;
+        let media = f.engine.media();
+        let held: Vec<_> = (0..MAX_CONSUMERS)
+            .map(|_| {
+                let media = Arc::clone(&media);
+                tokio::spawn(async move { media.snapshot("cam", Accept::ANY).await })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.requests().len() < MAX_CONSUMERS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every fetch reached the camera");
+        let refused = media.snapshot("cam", Accept::ANY).await;
+        assert!(
+            matches!(refused, Err(SnapshotError::Unavailable(_))),
+            "{refused:?}"
+        );
+        for task in held {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn mjpeg_answers_its_last_jpeg() {
         let f = Fixture::new(VideoCodec::Mjpeg, None).await;
         f.feed(0, true, &jpeg(1));

@@ -3,7 +3,8 @@
 //! In order:
 //!
 //! 1. **The camera's own snapshot URL** (`snapshot-source::http` /
-//!    `https`), when a JPEG is acceptable: one `GET` under the
+//!    `https`), when a JPEG is acceptable: one `GET` (at most
+//!    [`MAX_CONSUMERS`] at once per pipeline) under the
 //!    instance's network policy, with the same redirects, auth and TLS
 //!    pins as an MJPEG source; the answer must start with the JPEG SOI
 //!    marker and is at most 4 MiB.
@@ -25,7 +26,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::fmp4;
-use super::hub::{AccessUnit, Codec, CodecParams, SubscribeError};
+use super::hub::{AccessUnit, Codec, CodecParams, MAX_CONSUMERS, SubscribeError};
 use super::pipeline::MediaRegistry;
 use super::source::FRAME_TIMEOUT;
 use crate::host_impl::streaming_plugin::oxidhome::plugin::media::MediaSource;
@@ -153,6 +154,12 @@ impl MediaRegistry {
         {
             let source = Arc::clone(source);
             drop(pipeline);
+            let (source, fetching) = &*source;
+            let _permit = fetching.try_acquire().map_err(|_| {
+                SnapshotError::Unavailable(format!(
+                    "the camera already serves {MAX_CONSUMERS} snapshots"
+                ))
+            })?;
             return source
                 .snapshot()
                 .await
