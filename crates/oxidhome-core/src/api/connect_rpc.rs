@@ -80,6 +80,8 @@ use oxidhome_proto::proto::oxidhome::v1::{
     Token as ProtoToken, UpdateRoleRequest, UpdateRoleResponse,
 };
 
+use super::reauth::Reauth;
+use super::server::{may_tail, tail_step};
 use crate::Engine;
 use crate::auth::{Action, InvocationContext, Resource, ResourceKind, authorize};
 use crate::host_impl::plugin::oxidhome::plugin::capabilities::ButtonEvent as WitButtonEvent;
@@ -1527,8 +1529,22 @@ impl oxidhome_proto::connect::oxidhome::v1::EventsService for OxidHomeEvents {
         // so it also needs `event.read`.
         require_connect(&ctx, Action::EventSubscribe, &Resource::events())?;
         let after_id = request.to_owned_message().after_id;
-        if after_id.is_some() {
+        let replay = after_id.is_some();
+        if replay {
             require_connect(&ctx, Action::EventRead, &Resource::events())?;
+        }
+        // Re-checked while the stream runs (`super::reauth`); losing
+        // access ends it with `permission_denied`. Connect authorities
+        // are tokens.
+        let mut reauth = ctx
+            .extensions()
+            .get::<InvocationContext>()
+            .and_then(|invocation| Reauth::of(self.engine.auth_tokens(), invocation))
+            .ok_or_else(|| rpc_err(&ctx, ConnectError::internal("internal error")))?;
+        // Checked once more: the caller's roles were read before the
+        // re-checks' watch was made.
+        if !reauth.allowed(|c| may_tail(c, replay)).await {
+            return Err(rpc_err(&ctx, revoked()));
         }
 
         // Subscribe *before* returning the stream so the caller
@@ -1554,54 +1570,72 @@ impl oxidhome_proto::connect::oxidhome::v1::EventsService for OxidHomeEvents {
         // M7: live and replayed events alike withhold `bytes-val`
         // payloads unless the caller holds `blob.read`.
         let gate = std::sync::Arc::new(ctx_bytes_gate(&ctx, &self.engine));
-        let response_stream = futures_util::stream::unfold(Some(tail), move |tail| {
-            let gate = std::sync::Arc::clone(&gate);
-            async move {
-                use crate::state::TailItem;
-                let mut tail = tail?;
-                let body = match tail.next().await {
-                    Ok(Some(TailItem::Event(event))) => {
-                        tail_events_response::Body::Event(Box::new(wit_event_to_proto(
-                            std::sync::Arc::unwrap_or_clone(event),
-                            &gate,
-                        )))
-                    }
-                    Ok(Some(TailItem::Lagged {
-                        skipped,
-                        resume_after_id,
-                    })) => tail_events_response::Body::Lagged(Box::new(ProtoLagged {
-                        skipped,
-                        resume_after_id,
-                        ..Default::default()
-                    })),
-                    Ok(Some(TailItem::CursorExpired(expired))) => {
-                        tail_events_response::Body::CursorExpired(Box::new(ProtoCursorExpired {
-                            after_id: expired.after_id,
-                            oldest_id: expired.oldest_id,
-                            head_id: expired.head_id,
+        let response_stream = futures_util::stream::unfold(
+            Some((Box::pin(tail_step(tail)), reauth)),
+            move |state| {
+                let gate = std::sync::Arc::clone(&gate);
+                async move {
+                    use crate::state::TailItem;
+                    let (mut step, mut reauth) = state?;
+                    let (tail, item) = loop {
+                        tokio::select! {
+                            // A due re-check goes first, so no event is
+                            // sent past a refusal.
+                            biased;
+                            () = reauth.due() => {
+                                if !reauth.allowed(|c| may_tail(c, replay)).await {
+                                    return Some((Err(revoked()), None));
+                                }
+                            }
+                            done = &mut step => break done,
+                        }
+                    };
+                    let body = match item {
+                        Ok(Some(TailItem::Event(event))) => {
+                            tail_events_response::Body::Event(Box::new(wit_event_to_proto(
+                                std::sync::Arc::unwrap_or_clone(event),
+                                &gate,
+                            )))
+                        }
+                        Ok(Some(TailItem::Lagged {
+                            skipped,
+                            resume_after_id,
+                        })) => tail_events_response::Body::Lagged(Box::new(ProtoLagged {
+                            skipped,
+                            resume_after_id,
                             ..Default::default()
-                        }))
-                    }
-                    // Bus gone (engine shutting down), or the
-                    // stream already sent `CursorExpired`.
-                    Ok(None) => return None,
-                    Err(err) => {
-                        tracing::error!(target: "api.events", error = %err, "connect events tail stopped");
-                        return Some((
-                            Err(ConnectError::unavailable("event history unavailable")),
-                            None,
-                        ));
-                    }
-                };
-                Some((
-                    Ok(TailEventsResponse {
-                        body: Some(body),
-                        ..Default::default()
-                    }),
-                    Some(tail),
-                ))
-            }
-        });
+                        })),
+                        Ok(Some(TailItem::CursorExpired(expired))) => {
+                            tail_events_response::Body::CursorExpired(Box::new(
+                                ProtoCursorExpired {
+                                    after_id: expired.after_id,
+                                    oldest_id: expired.oldest_id,
+                                    head_id: expired.head_id,
+                                    ..Default::default()
+                                },
+                            ))
+                        }
+                        // Bus gone (engine shutting down), or the
+                        // stream already sent `CursorExpired`.
+                        Ok(None) => return None,
+                        Err(err) => {
+                            tracing::error!(target: "api.events", error = %err, "connect events tail stopped");
+                            return Some((
+                                Err(ConnectError::unavailable("event history unavailable")),
+                                None,
+                            ));
+                        }
+                    };
+                    Some((
+                        Ok(TailEventsResponse {
+                            body: Some(body),
+                            ..Default::default()
+                        }),
+                        Some((Box::pin(tail_step(tail)), reauth)),
+                    ))
+                }
+            },
+        );
         // H4: acknowledge an accepted cursor, so a client can tell a
         // resumed stream from a cursor that expired at open.
         let response = Response::stream(response_stream);
@@ -1610,6 +1644,11 @@ impl oxidhome_proto::connect::oxidhome::v1::EventsService for OxidHomeEvents {
             None => response,
         })
     }
+}
+
+/// How a tail ends when its caller loses access.
+fn revoked() -> ConnectError {
+    ConnectError::permission_denied("access revoked")
 }
 
 /// M7: `bytes-val` state-change fields the subscriber's [`BytesGate`]
