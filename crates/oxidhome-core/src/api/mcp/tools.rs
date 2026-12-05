@@ -40,6 +40,9 @@
 //!   no `tokens.create`: M7 keeps credentials out of every MCP
 //!   response (an LLM's context), so tokens are minted over the CLI,
 //!   REST or Connect.
+//! - `devices.snapshot` (Phase 9.4 — a camera's still as MCP image
+//!   content, gated like `GET /api/v1/devices/{id}/snapshot`:
+//!   `blob.read` with the `camera` category, a `warn` row per read).
 //! - `plugins.install` (14.3g — mutating admin, destructive,
 //!   gated on `plugin.install`; tool-shape of `POST
 //!   /api/v1/plugins`). Loopback-only (14.1 Origin+Host
@@ -364,6 +367,22 @@ pub(super) fn list_tools() -> Vec<Tool> {
                 .open_world(true),
         ),
         Tool::new(
+            "devices.snapshot",
+            "A still image of a camera device as JPEG image content: the camera's own \
+             snapshot URL or an MJPEG stream's last frame. H.264 / H.265 cameras without a \
+             snapshot URL have no JPEG (no decoder on this host) and answer an error. \
+             SENSITIVE: gated on `blob.read` with the `camera` category; every read is \
+             audited. Same as `GET /api/v1/devices/{id}/snapshot` with `Accept: image/jpeg`.",
+            Arc::new(devices_snapshot_schema()),
+        )
+        .with_title("Camera snapshot")
+        .annotate(
+            ToolAnnotations::new()
+                .read_only(true)
+                .destructive(false)
+                .open_world(true),
+        ),
+        Tool::new(
             "tokens.list",
             "List every API token with its owner flag and roles. \
              Never returns a secret. The owner token only (`token.manage`). Same shape as \
@@ -632,6 +651,7 @@ pub(super) fn canonical_tool_name(name: &str) -> &'static str {
         "plugins.set_network_grant" => "plugins.set_network_grant",
         "plugins.reset_network_grant" => "plugins.reset_network_grant",
         "tokens.list" => "tokens.list",
+        "devices.snapshot" => "devices.snapshot",
         _ => "unknown",
     }
 }
@@ -717,6 +737,11 @@ pub(super) async fn call(
         ),
         "plugins.install" => ("plugins.install", Action::PluginInstall, Resource::Host),
         "tokens.list" => ("tokens.list", Action::TokenManage, Resource::Host),
+        "devices.snapshot" => (
+            "devices.snapshot",
+            Action::BlobRead,
+            Resource::pre_check(ResourceKind::Device),
+        ),
         "plugins.set_network_grant" => (
             "plugins.set_network_grant",
             Action::PolicyManage,
@@ -812,6 +837,7 @@ pub(super) async fn call(
         "plugins.start" => plugins_start_call(engine.clone(), request.arguments, &invocation).await,
         "plugins.install" => plugins_install_call(engine.clone(), request.arguments).await,
         "tokens.list" => tokens_list_call(engine.clone(), request.arguments).await,
+        "devices.snapshot" => devices_snapshot_call(&engine, request.arguments, &invocation).await,
         "plugins.set_network_grant" => {
             network_grant_call(engine.clone(), request.arguments, &invocation, false).await
         }
@@ -1123,6 +1149,8 @@ enum ToolOutcome {
         is_error: bool,
         audit: crate::api::auth::DomainOutcome,
     },
+    /// Image content: base64 data and its MIME type.
+    Image(String, &'static str),
     /// Client sent bad arguments. Maps to `-32602`.
     InvalidParams(String),
     /// URI/arguments are valid, but the response would
@@ -1201,6 +1229,9 @@ impl ToolOutcome {
                     CallToolResult::structured(value)
                 })
             }
+            Self::Image(data, mime) => Ok(CallToolResult::success(vec![ContentBlock::image(
+                data, mime,
+            )])),
             Self::InvalidParams(reason) => Err(McpError::invalid_params(reason, None)),
             Self::TooLarge(reason) => Err(McpError::new(RESOURCE_TOO_LARGE_CODE, reason, None)),
             Self::Busy(reason) => Err(McpError::new(RESOURCE_BUSY_CODE, reason, None)),
@@ -1227,7 +1258,7 @@ impl ToolOutcome {
             // the tool WAS invoked. Matches the REST
             // send-command path (`200` with a
             // `CommandResult::Err` in the body).
-            Self::Ok { .. } | Self::ExecErr { .. } | Self::Command { .. } => 200,
+            Self::Ok { .. } | Self::ExecErr { .. } | Self::Command { .. } | Self::Image(..) => 200,
             Self::UnknownTool(_) => 404,
             Self::InvalidParams(_) => 400,
             Self::TooLarge(_) => 413,
@@ -1239,7 +1270,9 @@ impl ToolOutcome {
 
     fn decision(&self) -> &'static str {
         match self {
-            Self::Ok { .. } | Self::ExecErr { .. } | Self::Command { .. } => "allow",
+            Self::Ok { .. } | Self::ExecErr { .. } | Self::Command { .. } | Self::Image(..) => {
+                "allow"
+            }
             Self::UnknownTool(_)
             | Self::Denied { .. }
             | Self::InvalidParams(_)
@@ -2415,6 +2448,81 @@ fn plugins_show_call(
     }
 }
 
+// ── devices.snapshot ────────────────────────────────────────────
+
+fn devices_snapshot_schema() -> serde_json::Map<String, JsonValue> {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["device_id"],
+        "properties": {
+            "device_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The camera device's id.",
+            }
+        }
+    });
+    match schema {
+        JsonValue::Object(map) => map,
+        _ => unreachable!("json! macro built with object literal"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevicesSnapshotArgs {
+    device_id: String,
+}
+
+/// `devices.snapshot`: the REST snapshot read
+/// ([`crate::api::snapshot::read`]) for a JPEG only.
+async fn devices_snapshot_call(
+    engine: &Engine,
+    arguments: Option<serde_json::Map<String, JsonValue>>,
+    invocation: &InvocationContext,
+) -> ToolOutcome {
+    use crate::api::snapshot::{Refusal, read};
+    use crate::media::snapshot::{Accept, Still};
+    use base64::Engine as _;
+    let args: DevicesSnapshotArgs =
+        match serde_json::from_value(JsonValue::Object(arguments.unwrap_or_default())) {
+            Ok(a) => a,
+            Err(err) => {
+                return ToolOutcome::InvalidParams(format!(
+                    "devices.snapshot arguments do not match the input schema: {err}",
+                ));
+            }
+        };
+    if args.device_id.is_empty() {
+        return ToolOutcome::InvalidParams("`device_id` must not be empty".into());
+    }
+    let jpeg = Accept {
+        jpeg: true,
+        mp4: false,
+    };
+    match read(engine, invocation, &args.device_id, jpeg).await {
+        Ok(Still::Jpeg(bytes)) => {
+            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            if data.len() > super::resources::MAX_BLOB_BODY_BYTES {
+                return ToolOutcome::TooLarge(format!(
+                    "the snapshot is {} bytes, over what an MCP response carries",
+                    bytes.len()
+                ));
+            }
+            ToolOutcome::Image(data, "image/jpeg")
+        }
+        Ok(Still::Mp4(_)) => ToolOutcome::Internal("a JPEG was asked for".into()),
+        Err(Refusal::Denied(required)) => ToolOutcome::Denied { required },
+        Err(Refusal::Snapshot(e)) => ToolOutcome::ExecErr {
+            message: e.to_string(),
+            structured: None,
+            domain_kind: None,
+        },
+        Err(Refusal::Audit) => ToolOutcome::Internal("sensitive read refused".into()),
+    }
+}
+
 // ── plugins.stop ────────────────────────────────────────────────
 
 fn plugins_stop_schema() -> serde_json::Map<String, JsonValue> {
@@ -3480,5 +3588,69 @@ async fn tokens_list_call(
         },
         EncodedBody::TooLarge(reason) => ToolOutcome::TooLarge(reason),
         EncodedBody::SerializeFailed(reason) => ToolOutcome::Internal(reason),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::api::snapshot::tests::Fixture;
+    use crate::auth::{ActorKind, Principal, Transport};
+    use crate::host_impl::streaming_plugin::oxidhome::plugin::media::VideoCodec;
+    use crate::media::source::test_http::jpeg;
+
+    async fn snapshot(f: &Fixture, role: &str) -> Result<CallToolResult, McpError> {
+        let tokens = f.engine.auth_tokens();
+        let issued = tokens.create("t", &[role]).unwrap();
+        let rec = tokens.get(&issued.id).unwrap().unwrap();
+        let actor = crate::api::auth::actor_from_record(&rec, &tokens);
+        let principal = Principal::token(ActorKind::Mcp, &actor, Transport::McpHttp);
+        let request: CallToolRequestParams = serde_json::from_value(json!({
+            "name": "devices.snapshot",
+            "arguments": {"device_id": "cam"},
+        }))
+        .unwrap();
+        call(
+            f.engine.clone(),
+            request,
+            &actor,
+            principal,
+            Box::pin(std::future::pending()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn answers_image_content_with_a_camera_grant_only() {
+        use base64::Engine as _;
+        let f = Fixture::new(VideoCodec::Mjpeg, None).await;
+        f.feed(0, true, &jpeg(4));
+        let result = snapshot(&f, "member").await.unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let image = result.content[0].as_image().expect("image content");
+        assert_eq!(image.mime_type, "image/jpeg");
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(&image.data)
+            .unwrap();
+        assert_eq!(data, jpeg(4));
+        let warn = |f: &Fixture| {
+            f.warn_rows()
+                .into_iter()
+                .filter(|r| r.path == "authz.blob.read:cam")
+                .count()
+        };
+        assert_eq!(warn(&f), 1, "the read is audited before it is answered");
+        for role in ["agent", "guest"] {
+            let err = snapshot(&f, role).await.unwrap_err();
+            assert_eq!(err.code, SCOPE_DENIED_CODE, "{role}");
+        }
+        assert_eq!(warn(&f), 1);
+    }
+
+    #[tokio::test]
+    async fn h264_has_no_jpeg() {
+        let f = Fixture::new(VideoCodec::H264, None).await;
+        let result = snapshot(&f, "member").await.unwrap();
+        assert_eq!(result.is_error, Some(true));
     }
 }

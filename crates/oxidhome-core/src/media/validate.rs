@@ -6,7 +6,7 @@
 //! well-formed one asking for something this build can't do (an `http`
 //! or `https` source demuxed as anything but `multipart-jpeg`, a
 //! transcoding step, a sink other than the host's
-//! own live view, a snapshot source, motion activation) is refused with
+//! own live view, motion activation) is refused with
 //! `unavailable`, and only once the whole description passed the
 //! `invalid-argument` checks, so a plugin sees the same answer whatever
 //! the build.
@@ -51,11 +51,14 @@ pub struct Plan {
     pub tracks: Vec<TrackPlan>,
     /// The network source.
     pub network: Option<NetworkPlan>,
+    /// The camera's own snapshot URL (`snapshot-source::http` /
+    /// `https`); none takes snapshots from the stream.
+    pub snapshot: Option<NetworkPlan>,
     /// `on-demand` (else `always`).
     pub on_demand: bool,
 }
 
-/// A network source the host opens.
+/// A network source or snapshot URL the host opens.
 #[derive(Debug, Clone)]
 pub struct NetworkPlan {
     pub scheme: Scheme,
@@ -66,9 +69,10 @@ pub struct NetworkPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
     Rtsp,
-    /// MJPEG (`multipart/x-mixed-replace`) over `http://`.
+    /// `http://`: MJPEG (`multipart/x-mixed-replace`) for a source,
+    /// one JPEG for a snapshot.
     Http,
-    /// MJPEG over `https://`.
+    /// The same over `https://`.
     Https,
 }
 
@@ -115,9 +119,19 @@ pub fn validate_pipeline(pipeline: &wit::MediaPipeline) -> Result<Plan, types::E
         scheme,
         endpoint: endpoint.clone(),
     });
+    let snapshot = match &pipeline.snapshot {
+        Some(wit::SnapshotSource::Http(endpoint)) => Some((Scheme::Http, endpoint)),
+        Some(wit::SnapshotSource::Https(endpoint)) => Some((Scheme::Https, endpoint)),
+        Some(wit::SnapshotSource::FromStream) | None => None,
+    }
+    .map(|(scheme, endpoint)| NetworkPlan {
+        scheme,
+        endpoint: endpoint.clone(),
+    });
     Ok(Plan {
         tracks: check.tracks,
         network,
+        snapshot,
         on_demand: pipeline.activation == wit::ActivationPolicy::OnDemand,
     })
 }
@@ -165,15 +179,8 @@ impl Check {
         if p.activation == wit::ActivationPolicy::MotionTriggered {
             self.unavailable("this host has no motion-triggered activation");
         }
-        match &p.snapshot {
-            None => {}
-            Some(wit::SnapshotSource::Http(ep) | wit::SnapshotSource::Https(ep)) => {
-                self.endpoint("snapshot", ep);
-                self.unavailable("this host can't take snapshots yet");
-            }
-            Some(wit::SnapshotSource::FromStream) => {
-                self.unavailable("this host can't take snapshots yet");
-            }
+        if let Some(wit::SnapshotSource::Http(ep) | wit::SnapshotSource::Https(ep)) = &p.snapshot {
+            self.endpoint("snapshot", ep);
         }
     }
 
@@ -454,8 +461,8 @@ fn default_clock(codec: Codec, sample_rate: Option<u32>) -> Option<u32> {
 mod tests {
     use super::*;
     use wit::{
-        ActivationPolicy, AudioCodec, MediaCodec, MediaPipeline, MediaSource, OutputSink,
-        PipeFormat, PipeTrack, PluginPipeConfig, VideoCodec,
+        ActivationPolicy, AudioCodec, MediaCodec, MediaPipeline, MediaSource, NetworkEndpoint,
+        OutputSink, PipeFormat, PipeTrack, PluginPipeConfig, SnapshotSource, VideoCodec,
     };
 
     fn track(format: PipeFormat, codec: MediaCodec) -> PipeTrack {
@@ -518,5 +525,24 @@ mod tests {
         assert_eq!(kind(&validate_pipeline(&p)), "invalid");
         p.sinks = vec![OutputSink::Webrtc, OutputSink::Rtsp("main".into())];
         assert_eq!(kind(&validate_pipeline(&p)), "unavailable");
+    }
+
+    #[test]
+    fn snapshot_sources_are_served() {
+        let mut p = pipe(vec![h264(PipeFormat::ElementaryStream)]);
+        p.snapshot = Some(SnapshotSource::FromStream);
+        assert!(validate_pipeline(&p).unwrap().snapshot.is_none());
+        let ep = |path: &str| NetworkEndpoint {
+            host: "cam.local".into(),
+            port: None,
+            path: path.into(),
+            credential: None,
+        };
+        p.snapshot = Some(SnapshotSource::Https(ep("/snap.jpg")));
+        let plan = validate_pipeline(&p).unwrap().snapshot.unwrap();
+        assert_eq!(plan.scheme, Scheme::Https);
+        assert_eq!(plan.endpoint.path, "/snap.jpg");
+        p.snapshot = Some(SnapshotSource::Http(ep("snap.jpg")));
+        assert_eq!(kind(&validate_pipeline(&p)), "invalid");
     }
 }

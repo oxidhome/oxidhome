@@ -292,6 +292,30 @@ impl Muxer {
     }
 }
 
+/// `unit`, a video keyframe of a pipeline whose tracks have `params`, as
+/// a whole one-frame fMP4: the init segment of its track alone and one
+/// fragment carrying it. A snapshot a browser decodes, with no decoding
+/// here.
+///
+/// # Errors
+///
+/// [`MuxError`] as for [`Muxer::new`], and [`MuxError::NoTracks`] when
+/// `unit`'s track isn't the one video track the muxer takes.
+pub fn keyframe(params: &[CodecParams], unit: &AccessUnit) -> Result<Vec<u8>, MuxError> {
+    let mut muxer = Muxer::new(params)?;
+    muxer
+        .tracks
+        .retain(|t| t.source == unit.track && t.params.codec.is_video());
+    let Some(track) = muxer.tracks.first_mut() else {
+        return Err(MuxError::NoTracks);
+    };
+    track.id = 1;
+    let duration = track.last_duration;
+    let mut out = muxer.init_segment()?;
+    out.extend(fragment(1, 1, 0, duration, unit)?);
+    Ok(out)
+}
+
 /// Longest gap between two units of a track taken as a duration.
 const MAX_GAP_SECS: u64 = 5;
 
@@ -1138,5 +1162,33 @@ mod tests {
         other[1].channels = Some(2);
         assert!(m.matches(&other));
         assert!(!m.matches(&params[..0]));
+    }
+
+    #[test]
+    fn a_keyframe_is_a_whole_one_frame_file() {
+        let params = [audio(Codec::Aac, 16_000), h264()];
+        let idr = unit(1, 90_000, true, b"\0\0\0\x02\x65\x88");
+        let file = keyframe(&params, &idr).unwrap();
+        let buf = &mut &file[..];
+        mp4::Ftyp::decode(buf).unwrap();
+        let moov = mp4::Moov::decode(buf).unwrap();
+        assert_eq!(moov.trak.len(), 1, "the video track alone");
+        assert_eq!(moov.trak[0].tkhd.track_id, 1);
+        assert!(matches!(
+            moov.trak[0].mdia.minf.stbl.stsd.codecs[0],
+            mp4::Codec::Avc1(_)
+        ));
+        let fragments = parse_fragments(buf);
+        assert_eq!(fragments.len(), 1);
+        let (track, time, duration, flags, data) = &fragments[0];
+        assert_eq!((*track, *time, *duration, *flags), (1, 0, 3000, SYNC));
+        assert_eq!(&data[..], &idr.data[..]);
+        // Not the video track: nothing to show.
+        let other = AccessUnit {
+            track: 0,
+            codec: Codec::Aac,
+            ..idr
+        };
+        assert_eq!(keyframe(&params, &other), Err(MuxError::NoTracks));
     }
 }

@@ -1104,15 +1104,22 @@ interface media {
     motion-triggered,
   }
 
-  /// Where the host takes still images of the stream from.
+  /// Where the host takes still images of the stream from, for a
+  /// consumer's snapshot read (`GET /api/v1/devices/{id}/snapshot`, MCP
+  /// `devices.snapshot`). `media-pipeline.snapshot = none` is the same
+  /// as `from-stream`.
   variant snapshot-source {
     /// The camera's own snapshot URL over `http://`, under the same
-    /// network policy as a `media-source::http`.
+    /// network policy, redirects, auth and TLS pin as a
+    /// `media-source::http`. One `GET` per snapshot read; the answer must
+    /// start with the JPEG SOI marker (`FF D8`) and be at most 4 MiB.
+    /// When a JPEG is wanted it wins over the stream.
     http(network-endpoint),
     /// The same over `https://`.
     https(network-endpoint),
     /// From the stream itself: the last JPEG of an MJPEG track, or the
-    /// last keyframe of an H.264/H.265 track.
+    /// last keyframe of an H.264/H.265 track as a one-frame MP4 (the host
+    /// has no decoder, so no JPEG of it).
     from-stream,
   }
 

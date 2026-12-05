@@ -160,6 +160,11 @@ pub fn build_router(engine: Engine) -> Router {
             "/api/v1/devices/{device_id}/stream/session",
             post(super::media_stream::post_stream_session),
         )
+        // Phase 9.4: one still image, gated like the stream.
+        .route(
+            "/api/v1/devices/{device_id}/snapshot",
+            get(super::snapshot::get_snapshot),
+        )
         .layer(from_fn_with_state(auth_state.clone(), require_token));
 
     // Phase 9.3: the MSE stream takes a bearer (through
