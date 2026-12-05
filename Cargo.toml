@@ -59,7 +59,7 @@ oxidhome-wit = { path = "crates/oxidhome-wit", default-features = false }
 # Phase 2 wires `wasmtime-wasi`'s p2 (clocks, io, cli, random, …) so
 # libstd-pulled WASI imports resolve; Phase 8 adds its sockets and
 # `wasmtime-wasi-http` for `streaming-plugin` instances.
-wasmtime = { version = "=51.0.0", default-features = false, features = [
+wasmtime = { version = "=51.0.1", default-features = false, features = [
   "runtime",
   "component-model",
   "async",
@@ -69,12 +69,12 @@ wasmtime = { version = "=51.0.0", default-features = false, features = [
   # the host-runtime `?` plumbing keeps working with `anyhow::Result`.
   "anyhow",
 ] }
-wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p2"] }
+wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
 # `p2` only: no `default-send-request`, which brings rustls and
 # `webpki-roots`. The host sends requests itself
 # (`runtime::network::http`), connecting to the address its network
 # policy checked.
-wasmtime-wasi-http = { version = "=51.0.0", default-features = false, features = ["p2"] }
+wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2"] }
 # Cross-crate ABI surfaces are sensitive — a silent minor bump in bindgen
 # output could break either side. The toolchain job above only moves it
 # to a release on wasmtime's wasm-tools line. See the exact-pinning
