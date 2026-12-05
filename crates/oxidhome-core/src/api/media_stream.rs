@@ -641,7 +641,7 @@ mod tests {
             };
             let plan = validate_pipeline(&description).expect("valid");
             media
-                .start("cam", description, plan, None, Clock::system())
+                .start("cam", description, plan, None, None, Clock::system())
                 .expect("started");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -977,7 +977,7 @@ mod tests {
         };
         let plan = validate_pipeline(&description).unwrap();
         media
-            .start("cam", description, plan, None, Clock::system())
+            .start("cam", description, plan, None, None, Clock::system())
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1018,7 +1018,7 @@ mod tests {
         };
         let plan = validate_pipeline(&description).unwrap();
         media
-            .start("cam", description, plan, None, Clock::system())
+            .start("cam", description, plan, None, None, Clock::system())
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

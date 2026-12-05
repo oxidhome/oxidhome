@@ -25,6 +25,7 @@ pub mod network_admin;
 pub mod offline;
 mod reauth;
 pub(crate) mod server;
+mod snapshot;
 pub mod token_admin;
 mod ui_ticket;
 
