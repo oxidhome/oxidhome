@@ -1,6 +1,7 @@
 //! Re-authorization of long-lived streams: the camera stream
-//! ([`super::media_stream`]) and the event tails (the WebSocket
-//! `GET /api/v1/events/tail` and Connect `TailEvents`).
+//! ([`super::media_stream`]), the event tails (the WebSocket
+//! `GET /api/v1/events/tail` and Connect `TailEvents`) and the wait of
+//! MCP `events.subscribe`.
 //!
 //! A stream is authorized when it opens, then again every [`RECHECK`]
 //! and on every token revocation or role update
