@@ -23,6 +23,13 @@
 //!   asks for it (`401`) from its own origin. A LAN camera's self-signed
 //!   certificate is pinned on first use under the device id.
 //!
+//! Any `snapshot` source is served: [`SnapshotSource::Http`] /
+//! [`SnapshotSource::Https`] name the camera's own JPEG snapshot URL
+//! (the same network rules, auth and pin as an MJPEG source; the answer
+//! must be a JPEG of at most 4 MiB); without one ([`SnapshotSource::FromStream`]
+//! or `None`) the host takes the still from the stream (an MJPEG
+//! stream's last JPEG, or an H.264 / H.265 keyframe as a one-frame MP4).
+//!
 //! Consumers read access units.
 //!
 //! Feed a pipe through the device's [`PipelineHandle`] ([`pipeline`]):

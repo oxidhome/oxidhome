@@ -24,6 +24,7 @@ mod media_stream;
 pub mod network_admin;
 pub mod offline;
 pub(crate) mod server;
+mod snapshot;
 pub mod token_admin;
 mod ui_ticket;
 

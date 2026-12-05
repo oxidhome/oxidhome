@@ -84,6 +84,7 @@ share one axum listener, so a household hub only exposes one endpoint.
 | Tool | `events.history` | `event.read` | Tool-shape of `oxidhome://events`. |
 | Tool | `events.subscribe` | `event.read` | Long-poll for events past an `after_id` cursor (`timeout_ms` default 5 s, cap 30 s). |
 | Tool | `plugins.list` / `plugins.show` | `plugin.read` | Read-only. |
+| Tool | `devices.snapshot` | `blob.read` + `camera` | A camera's still as JPEG image content (its snapshot URL or an MJPEG stream's last frame); an H.264 / H.265 camera without a snapshot URL answers a tool error. Each read writes a `warn` audit row. REST: `GET /api/v1/devices/{id}/snapshot`. |
 | Tool | `plugins.install` | `plugin.install` | Takes an absolute `source_dir` (no `..` components) that must exist on the daemon-local filesystem — the tool copies from there into `<state_dir>/plugins/`. |
 | Tool | `plugins.start` / `plugins.stop` | `instance.start` / `instance.stop` | Runtime lifecycle. |
 | Tool | `plugins.uninstall` | `plugin.uninstall` | Refuses if instances still running. |

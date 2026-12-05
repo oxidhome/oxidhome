@@ -16,7 +16,7 @@ use crate::host_impl::plugin::oxidhome::plugin::capabilities::CapabilitySpec;
 use crate::host_impl::streaming_plugin::oxidhome::plugin::{host_media, media, types};
 use crate::media::pipeline::{StartError, WriteError};
 use crate::media::source::{NetworkSource, SourceEnv};
-use crate::media::validate::{credential_refs, validate_pipeline};
+use crate::media::validate::{NetworkPlan, credential_refs, validate_pipeline};
 use crate::media::{PipeWriter, PipelineHandle, TalkbackReader};
 use crate::native_policy::pipeline::validate_pipe_write_len;
 
@@ -77,20 +77,22 @@ impl PluginState {
                 .map_err(types::Error::InvalidArgument)?;
         }
         let plan = plan?;
-        let source = match &plan.network {
-            None => None,
-            Some(network) => Some(NetworkSource::new(
+        let config = std::sync::Arc::new(self.config.clone());
+        let open = |network: &NetworkPlan| {
+            NetworkSource::new(
                 network.clone(),
                 SourceEnv {
                     policy: std::sync::Arc::clone(&self.network),
                     tls: self.tls_client(),
-                    config: std::sync::Arc::new(self.config.clone()),
+                    config: std::sync::Arc::clone(&config),
                     device: device.to_owned(),
                 },
-            )),
+            )
         };
+        let source = plan.network.as_ref().map(open);
+        let snapshot = plan.snapshot.as_ref().map(open);
         self.media
-            .start(device, pipeline, plan, source, self.clock.clone())
+            .start(device, pipeline, plan, source, snapshot, self.clock.clone())
             .map_err(|StartError::Full(msg)| types::Error::Unavailable(msg))
     }
 
@@ -1023,7 +1025,7 @@ mod tests {
             (
                 "snapshot from stream",
                 with(|p| p.snapshot = Some(SnapshotSource::FromStream)),
-                "unavailable",
+                "ok",
             ),
             (
                 "snapshot over http",
@@ -1033,7 +1035,7 @@ mod tests {
                         ..ep()
                     }));
                 }),
-                "unavailable",
+                "ok",
             ),
             (
                 "snapshot credential not in the config",
