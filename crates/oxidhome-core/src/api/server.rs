@@ -3104,9 +3104,10 @@ fn js_string_escape(input: &str) -> String {
 /// `GET /api/v1/events/tail[?after_id=N]` — WebSocket upgrade that
 /// streams every bus event to the client as a JSON text frame. Gated
 /// on `event.subscribe`; `after_id` also needs `event.read`, since it
-/// replays history. Filter parameters (`--filter device=…`, topic
-/// prefix) are a follow-up; v1 streams everything and lets the
-/// client filter.
+/// replays history. Re-checked while the stream runs
+/// ([`super::reauth`]); losing access closes it with `1008`. Filter
+/// parameters (`--filter device=…`, topic prefix) are a follow-up; v1
+/// streams everything and lets the client filter.
 ///
 /// Frames (H4; see [`crate::state::EventTail`] and ARCHITECTURE.md
 /// "Event delivery"):
@@ -3182,7 +3183,13 @@ async fn tail_events(
     // M7: live and replayed events alike withhold `bytes-val`
     // payloads unless the caller holds `blob.read`.
     let gate = BytesGate::new(&ctx, &state.engine);
-    let mut response = upgrade.on_upgrade(move |socket| tail_events_loop(socket, tail, gate));
+    // REST authorities are tokens.
+    let Some(reauth) = super::reauth::Reauth::of(state.engine.auth_tokens(), &ctx) else {
+        return Ok((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
+    };
+    let replay = params.after_id.is_some();
+    let mut response =
+        upgrade.on_upgrade(move |socket| tail_events_loop(socket, tail, gate, reauth, replay));
     if let Some(id) = resume_after_id {
         response
             .headers_mut()
@@ -3206,10 +3213,18 @@ struct TailParams {
     after_id: Option<u64>,
 }
 
+/// Whether `ctx` may keep tailing events: `event.subscribe`, and
+/// `event.read` for a tail that replays history.
+pub(super) fn may_tail(ctx: &InvocationContext, replay: bool) -> bool {
+    let events = Resource::events();
+    authorize(ctx, Action::EventSubscribe, &events).allow
+        && (!replay || authorize(ctx, Action::EventRead, &events).allow)
+}
+
 /// One [`crate::state::EventTail::next`] step that owns the tail, so
 /// the WebSocket loop can keep the same step running across client
 /// frames.
-async fn tail_step(
+pub(super) async fn tail_step(
     mut tail: crate::state::EventTail,
 ) -> (
     crate::state::EventTail,
@@ -3219,9 +3234,25 @@ async fn tail_step(
     (tail, item)
 }
 
-async fn tail_events_loop(mut socket: WebSocket, tail: crate::state::EventTail, gate: BytesGate) {
+async fn tail_events_loop(
+    mut socket: WebSocket,
+    tail: crate::state::EventTail,
+    gate: BytesGate,
+    mut reauth: super::reauth::Reauth,
+    replay: bool,
+) {
     use crate::state::TailItem;
     use axum::extract::ws::{CloseFrame, Message};
+    let revoked = Message::Close(Some(CloseFrame {
+        code: axum::extract::ws::close_code::POLICY,
+        reason: "access revoked".into(),
+    }));
+    // Checked once more as the stream starts: the caller's roles were
+    // read before the re-checks' watch was made.
+    if !reauth.allowed(|ctx| may_tail(ctx, replay)).await {
+        let _ = socket.send(revoked).await;
+        return;
+    }
     // C2e: per-subscriber mpsc queue. The tail ends when the bus
     // drops (engine shutdown). Drops due to a slow WebSocket happen
     // *for this subscriber only*.
@@ -3238,6 +3269,15 @@ async fn tail_events_loop(mut socket: WebSocket, tail: crate::state::EventTail, 
         // buses rather than waiting for the next publish to find
         // a dead send target.
         tokio::select! {
+            // A due re-check goes first, so no event is sent past a
+            // refusal.
+            biased;
+            () = reauth.due() => {
+                if !reauth.allowed(|ctx| may_tail(ctx, replay)).await {
+                    let _ = socket.send(revoked).await;
+                    break;
+                }
+            }
             (tail, item) = &mut step => {
                 step = Box::pin(tail_step(tail));
                 let text = match item {

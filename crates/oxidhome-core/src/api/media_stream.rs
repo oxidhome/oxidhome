@@ -25,9 +25,8 @@
 //! **Authorization.** A stream is a camera read: `blob.read` on the
 //! device with the `camera` sensitive category, through
 //! [`crate::auth::authorize()`], the same decision as a camera's bytes in
-//! state. Checked before the upgrade, then every [`RECHECK`] and on every
-//! token revocation or role change ([`TokenStore::policy_changes`])
-//! against the token's current roles; a refusal ends the stream. An
+//! state. Checked before the upgrade, then re-checked as the stream
+//! runs ([`super::reauth`]); a refusal ends the stream. An
 //! allowed stream writes a `warn` AUTHZ audit row when it starts and
 //! one with its duration when it stops.
 //!
@@ -49,19 +48,17 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, extract::FromRequestParts as _};
 use serde::Serialize;
-use tokio::sync::watch;
 
-use super::auth::{AuthState, actor_from_record, extract_bearer, require_token};
+use super::auth::{AuthState, extract_bearer, require_token};
 use super::authz::Forbidden;
+use super::reauth::{Reauth, current_ctx};
 use super::server::ApiState;
 use super::ui_ticket;
-use crate::auth::{Action, Decision, InvocationContext, Principal, Resource, Transport};
+use crate::auth::{Action, Decision, InvocationContext, Resource, Transport};
 use crate::media::fmp4::{MuxError, Muxer, codec_name, unsupported_video};
 use crate::media::{Codec, Consumer, MediaError, PipelineView, SubscribeError};
-use crate::state::{AuditLog, DeviceRegistry, TokenStore};
+use crate::state::{AuditLog, DeviceRegistry};
 
-/// How often a running stream re-authorizes its caller.
-const RECHECK: Duration = Duration::from_mins(1);
 /// Longest a frame may take to go out before the stream is ended.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest the close frame may take to go out.
@@ -273,21 +270,8 @@ pub(super) async fn get_stream_mse(
         // Clients send nothing but control frames.
         .max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE);
-    // Subscribed before the caller's roles are read, so a change after
-    // that read is seen by the stream.
-    let mut policy = state.engine.auth_tokens().policy_changes();
-    policy.borrow_and_update();
-    let bearer_ctx = parts.extensions.get::<InvocationContext>().cloned();
-    let (ctx, token_id) = match bearer_ctx {
-        Some(ctx) => {
-            let token_id = ctx
-                .root()
-                .authority()
-                .token_id()
-                .ok_or(StreamError::Internal)?
-                .to_owned();
-            (ctx, token_id)
-        }
+    let ctx = match parts.extensions.get::<InvocationContext>().cloned() {
+        Some(ctx) => ctx,
         None => ticket_ctx(&state, &device, ticket_of(parts.uri.query())?).await?,
     };
     let engine = &state.engine;
@@ -306,15 +290,15 @@ pub(super) async fn get_stream_mse(
         }
         Err(_) => return Err(StreamError::NoPipeline),
     };
+    // REST authorities are tokens.
+    let reauth = Reauth::of(engine.auth_tokens(), &ctx).ok_or(StreamError::Internal)?;
     let session = Session {
-        tokens: engine.auth_tokens(),
         devices,
         audit: engine.audit_log(),
         ctx,
-        token_id,
         device,
     };
-    Ok(upgrade.on_upgrade(move |socket| session.run(socket, consumer, decision, policy)))
+    Ok(upgrade.on_upgrade(move |socket| session.run(socket, consumer, decision, reauth)))
 }
 
 /// Verify a stream ticket for `device`, spend it, and build the
@@ -323,7 +307,7 @@ async fn ticket_ctx(
     state: &ApiState,
     device: &str,
     raw: Option<&str>,
-) -> Result<(InvocationContext, String), StreamError> {
+) -> Result<InvocationContext, StreamError> {
     let raw = raw.ok_or(StreamError::TicketBad)?;
     let now = SystemTime::now();
     let ticket = match ui_ticket::verify_stream(&state.engine.ui_ticket_secret(), raw, now) {
@@ -335,29 +319,12 @@ async fn ticket_ctx(
         return Err(StreamError::TicketBad);
     }
     let tokens = state.engine.auth_tokens();
-    let token_id = ticket.token_id;
-    let id = token_id.clone();
-    let ctx = tokio::task::spawn_blocking(move || current_ctx(&tokens, &id))
+    let id = ticket.token_id;
+    tokio::task::spawn_blocking(move || current_ctx(&tokens, &id, Transport::Rest))
         .await
         .map_err(|_| StreamError::Internal)?
         // A token revoked since it minted the ticket.
-        .ok_or(StreamError::TicketBad)?;
-    Ok((ctx, token_id))
-}
-
-/// The invocation of token `token_id` as it stands now: its current
-/// roles, `None` once it is revoked or gone. Blocks on the database.
-fn current_ctx(tokens: &TokenStore, token_id: &str) -> Option<InvocationContext> {
-    let rec = tokens.get(token_id).ok().flatten()?;
-    if rec.revoked_ms.is_some() {
-        return None;
-    }
-    let actor = actor_from_record(&rec, tokens);
-    Some(InvocationContext::external(Principal::token(
-        actor.kind(),
-        &actor,
-        Transport::Rest,
-    )))
+        .ok_or(StreamError::TicketBad)
 }
 
 /// Write a stream's start row (`decision`) or end row (`ended`), off
@@ -392,13 +359,10 @@ async fn record(
 
 /// A running stream.
 struct Session {
-    tokens: Arc<TokenStore>,
     devices: Arc<DeviceRegistry>,
     audit: Arc<AuditLog>,
     /// The invocation the audit rows carry.
     ctx: InvocationContext,
-    /// What the stream re-authorizes against.
-    token_id: String,
     device: String,
 }
 
@@ -437,11 +401,11 @@ impl Session {
         mut socket: WebSocket,
         mut consumer: Consumer,
         decision: Decision,
-        policy: watch::Receiver<u64>,
+        reauth: Reauth,
     ) {
         record(&self.audit, &self.ctx, &self.device, Some(&decision), None).await;
         let started = Instant::now();
-        let (end, detail) = self.stream(&mut socket, &mut consumer, policy).await;
+        let (end, detail) = self.stream(&mut socket, &mut consumer, reauth).await;
         // Detach before the close handshake: a lingering client
         // mustn't keep the pipeline wanted.
         drop(consumer);
@@ -470,13 +434,10 @@ impl Session {
     }
 
     /// Whether the token may still stream the device.
-    async fn allowed(&self) -> bool {
-        let (tokens, id) = (Arc::clone(&self.tokens), self.token_id.clone());
-        let Ok(Some(ctx)) = tokio::task::spawn_blocking(move || current_ctx(&tokens, &id)).await
-        else {
-            return false;
-        };
-        decide(&ctx, &self.devices, &self.device).allow
+    async fn allowed(&self, reauth: &mut Reauth) -> bool {
+        reauth
+            .allowed(|ctx| decide(ctx, &self.devices, &self.device).allow)
+            .await
     }
 
     /// Stream until it ends; how, with a detail for the close frame.
@@ -484,17 +445,12 @@ impl Session {
         &self,
         socket: &mut WebSocket,
         consumer: &mut Consumer,
-        mut policy: watch::Receiver<u64>,
+        mut reauth: Reauth,
     ) -> (End, Option<String>) {
-        let mut recheck = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
-        // Ticks missed during a slow send don't pile up into a burst
-        // of database reads.
-        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Checked once more as the stream starts: a revocation between
         // the upgrade's check and here would otherwise wait for the
         // next tick (a bearer's roles were read before the watch was).
-        policy.borrow_and_update();
-        if !self.allowed().await {
+        if !self.allowed(&mut reauth).await {
             return (End::REVOKED, None);
         }
         let mut muxer: Option<Muxer> = None;
@@ -547,13 +503,8 @@ impl Session {
                         }
                     }
                 }
-                _ = recheck.tick() => {
-                    if !self.allowed().await {
-                        return (End::REVOKED, None);
-                    }
-                }
-                Ok(()) = policy.changed() => {
-                    if !self.allowed().await {
+                () = reauth.due() => {
+                    if !self.allowed(&mut reauth).await {
                         return (End::REVOKED, None);
                     }
                 }
