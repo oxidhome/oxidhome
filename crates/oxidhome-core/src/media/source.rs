@@ -20,7 +20,8 @@
 //!   ([`super::ingest`]), as on an `rtp` pipe.
 //! - [`mjpeg`]: `media-source::http` / `https`, a
 //!   `multipart/x-mixed-replace` JPEG stream over the `wasi:http`
-//!   client's connections; each JPEG is a unit of one MJPEG track.
+//!   client's connections; each JPEG is a unit of one MJPEG track. The
+//!   same path fetches a `snapshot-source::http` / `https` JPEG.
 
 mod mjpeg;
 mod rtsp;
@@ -107,6 +108,20 @@ impl NetworkSource {
             Scheme::Rtsp => rtsp::run(self, hub).await,
             Scheme::Http | Scheme::Https => mjpeg::run(self, hub).await,
         };
+        self.scrub(&why)
+    }
+
+    /// Fetch one JPEG from the camera's snapshot URL (this source's
+    /// `http` / `https` endpoint); why it failed, scrubbed like a
+    /// failure reason.
+    pub(crate) async fn snapshot(&self) -> Result<bytes::Bytes, String> {
+        mjpeg::fetch_jpeg(self)
+            .await
+            .map_err(|why| self.scrub(&why))
+    }
+
+    /// `why` as a failure reason without this source's secrets.
+    fn scrub(&self, why: &str) -> String {
         // Server text lands in the reason, and a server may echo what it
         // was sent: no secret, credential or `Basic` token of it stays.
         let creds = self.credentials().ok().flatten();
@@ -116,7 +131,7 @@ impl NetworkSource {
         let mut secrets = crate::redact::config_secrets(&self.env.config);
         secrets.extend(creds.as_ref().map(|(_, password)| password.as_str()));
         secrets.extend(basic.as_deref());
-        let why = crate::redact::scrub_secret_values(&why, &secrets);
+        let why = crate::redact::scrub_secret_values(why, &secrets);
         reason(&crate::redact::scrub_text(&why))
     }
 

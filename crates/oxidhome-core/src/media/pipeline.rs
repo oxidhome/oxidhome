@@ -95,7 +95,7 @@ impl MediaRegistry {
         }
     }
 
-    fn get(&self, device: &str) -> Option<Arc<Pipeline>> {
+    pub(super) fn get(&self, device: &str) -> Option<Arc<Pipeline>> {
         lock(&self.by_device).get(device).and_then(Weak::upgrade)
     }
 
@@ -186,9 +186,9 @@ struct Track {
 pub struct Pipeline {
     id: u64,
     device: String,
-    description: wit::MediaPipeline,
+    pub(super) description: wit::MediaPipeline,
     plan: Plan,
-    hub: Arc<Hub>,
+    pub(super) hub: Arc<Hub>,
     tracks: Vec<Mutex<Track>>,
     end: Mutex<Option<End>>,
     /// Set once the pipeline ended: stops its task.
@@ -198,6 +198,10 @@ pub struct Pipeline {
     active: AtomicBool,
     /// The source the host opens, run by the pipeline's task.
     source: Option<NetworkSource>,
+    /// The camera's own snapshot URL (`snapshot-source::http` /
+    /// `https`), fetched per snapshot read, at most
+    /// [`MAX_CONSUMERS`](super::hub::MAX_CONSUMERS) at once.
+    pub(super) snapshot: Option<Arc<(NetworkSource, Semaphore)>>,
     clock: Clock,
 }
 
@@ -509,7 +513,8 @@ impl MediaState {
     }
 
     /// Start `device`'s pipeline under `plan`, replacing (restarting)
-    /// the one it has. `source` is the network source `plan` names.
+    /// the one it has. `source` is the network source `plan` names, and
+    /// `snapshot` its snapshot URL.
     ///
     /// # Errors
     ///
@@ -520,6 +525,7 @@ impl MediaState {
         description: wit::MediaPipeline,
         plan: Plan,
         mut source: Option<NetworkSource>,
+        snapshot: Option<NetworkSource>,
         clock: Clock,
     ) -> Result<(), StartError> {
         // A restart keeps its place under the ceilings, and waits out the
@@ -584,6 +590,8 @@ impl MediaState {
             done: watch::Sender::new(false),
             active: AtomicBool::new(false),
             source,
+            snapshot: snapshot
+                .map(|source| Arc::new((source, Semaphore::new(super::hub::MAX_CONSUMERS)))),
             clock: clock.clone(),
         });
         // An `always` source is wanted from the start; an `on-demand`
@@ -780,7 +788,7 @@ mod tests {
     ) -> Result<(), StartError> {
         let d = description(activation);
         let plan = validate_pipeline(&d).unwrap();
-        state.start(device, d, plan, None, clock)
+        state.start(device, d, plan, None, None, clock)
     }
 
     /// Let spawned tasks run.
