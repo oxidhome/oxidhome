@@ -99,7 +99,7 @@ ipnet = { version = "2.12.0", default-features = false, features = ["serde", "st
 # (consistent build/cross-compile story for the Pi / ARM-NAS targets the
 # OS supports). The Phase-5a KV store + the Phase-5b/c/d additions all
 # go through this one dep. WAL mode is enabled in `state::db`.
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 semver = { version = "1.0.28", default-features = false, features = ["serde", "std"] }
 serde = { version = "1.0.228", features = ["derive"] }
 # `serde_json` is the bridge between the WIT `value` variant and arbitrary
@@ -130,7 +130,7 @@ aho-corasick = { version = "1.1.4", default-features = false, features = ["std"]
 # install and boot-scan. `default-features = false` drops the
 # `resolve-http` + `reqwest` + TLS chain — meta-validation runs
 # against the bundled draft-2020-12 meta-schema, no network.
-jsonschema = { version = "0.63.0", default-features = false }
+jsonschema = { version = "0.66.0", default-features = false }
 # Phase 14 (MCP): official Rust SDK (`rmcp`, from
 # `github.com/modelcontextprotocol/rust-sdk`). We deliberately
 # split the server-side transport feature
@@ -191,7 +191,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 # proto-only build answers `Content-Type: application/json` with HTTP
 # 415. The Connect wire format we expose is the curl-debuggable JSON
 # one, so the gate has to stay on.
-connectrpc = { version = "=0.9.1", default-features = false, features = ["axum", "server", "json"] }
+connectrpc = { version = "=0.10.0", default-features = false, features = ["axum", "server", "json"] }
 # `buffa` is the message-codegen runtime the generated code links
 # against. The Connect runtime (`connectrpc`) carries its own
 # transitive pin; this one keeps the generated message types in
@@ -226,7 +226,7 @@ rustls-native-certs = "0.8.5"
 # `SO_REUSEADDR` and multicast membership, which `wasmtime-wasi`'s UDP
 # socket doesn't expose; `if-addrs` lists the host's interface networks.
 socket2 = { version = "0.6.3", features = ["all"] }
-if-addrs = { version = "0.15.0", features = ["link-local"] }
+if-addrs = { version = "0.16.0", features = ["link-local"] }
 # Test-only: certificates for the local TLS servers in the test-host
 # HTTPS tests. `ring` like rustls above, no PEM.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
@@ -252,7 +252,7 @@ sha2 = { version = "0.11.1", default-features = false }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # Phase 9 (media): H.264 sequence parameter set parsing, for the frame
 # size of a pipe track. Pure Rust, MIT/Apache-2.0.
-h264-reader = "0.9.0"
+h264-reader = "0.10.0"
 # Phase 9.2: RTSP client for `media-source::rtsp`. Pure Rust, MIT OR
 # Apache-2.0. The host takes its raw RTP packets and depacketizes them
 # itself (`media::ingest`); retina's parsers only read the parameter
