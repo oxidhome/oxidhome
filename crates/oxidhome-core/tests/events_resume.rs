@@ -1,6 +1,7 @@
 //! H4: cursor resume on the live event streams (JSON WebSocket tail
-//! and Connect `TailEvents`). The handoff race itself is covered by
-//! `state::event_tail` unit tests; these check the wire protocol.
+//! and Connect `TailEvents`), and their re-authorization while they
+//! run. The handoff race itself is covered by `state::event_tail` unit
+//! tests; these check the wire protocol.
 
 mod support;
 use std::net::SocketAddr;
@@ -264,8 +265,14 @@ fn connect_envelope(payload: &[u8]) -> Vec<u8> {
 
 /// Read Connect stream messages until `n` data messages (or the
 /// end-of-stream frame) have arrived.
-async fn connect_messages(body: Body, n: usize) -> (Vec<Value>, Option<Value>) {
-    let mut body = body;
+async fn connect_messages(mut body: Body, n: usize) -> (Vec<Value>, Option<Value>) {
+    connect_messages_from(&mut body, n).await
+}
+
+/// [`connect_messages`] from a body read again later. Bytes read past
+/// the `n`th message are dropped, so call it again only for messages
+/// sent after this call returned.
+async fn connect_messages_from(body: &mut Body, n: usize) -> (Vec<Value>, Option<Value>) {
     let mut buf: Vec<u8> = Vec::new();
     let mut out = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -305,13 +312,17 @@ async fn connect_tail(engine: &Engine, actions: &[&str], request: &[u8]) -> (Opt
         .auth_tokens()
         .mint("connect", actions)
         .expect("token");
+    connect_tail_as(engine, &token.plaintext, request).await
+}
+
+async fn connect_tail_as(engine: &Engine, bearer: &str, request: &[u8]) -> (Option<String>, Body) {
     let response = build_router(engine.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/oxidhome.v1.EventsService/TailEvents")
                 .header(header::CONTENT_TYPE, "application/connect+json")
-                .header(header::AUTHORIZATION, format!("Bearer {}", token.plaintext))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .body(Body::from(connect_envelope(request)))
                 .expect("request"),
         )
@@ -513,4 +524,131 @@ async fn replayed_events_withhold_bytes_without_blobs_read() {
     let (messages, _) = connect_messages(body, 1).await;
     let value = &messages[0]["event"]["stateChanged"]["fields"][0]["value"];
     assert!(value.get("bytesVal").is_some(), "{value}");
+}
+
+/// What happens to an open tail of a token holding role `tailer`
+/// (`event.subscribe`) when the policy changes.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    /// The token is revoked.
+    Revoke,
+    /// `tailer` loses `event.subscribe`.
+    DropAction,
+    /// Another token is revoked and another role updated.
+    Unrelated,
+}
+
+/// A token holding `tailer`, and the change applied.
+fn tailer(engine: &Engine) -> oxidhome_core::state::IssuedToken {
+    let tokens = engine.auth_tokens();
+    tokens
+        .create_role("tailer", br#"[{"actions":["event.subscribe"]}]"#)
+        .expect("role");
+    tokens
+        .create_role("other", br#"[{"actions":["device.list"]}]"#)
+        .expect("role");
+    tokens.create("tailer", &["tailer"]).expect("token")
+}
+
+fn apply(engine: &Engine, change: Change, token: &oxidhome_core::state::IssuedToken) {
+    let tokens = engine.auth_tokens();
+    match change {
+        Change::Revoke => assert!(tokens.revoke(&token.id).expect("revoke")),
+        Change::DropAction => {
+            tokens
+                .update_role("tailer", br#"[{"actions":["device.list"]}]"#)
+                .expect("update");
+        }
+        Change::Unrelated => {
+            let other = tokens.create("other", &["other"]).expect("token");
+            assert!(tokens.revoke(&other.id).expect("revoke"));
+            tokens
+                .update_role("other", br#"[{"actions":["device.read"]}]"#)
+                .expect("update");
+        }
+    }
+}
+
+async fn ws_tail_after(change: Change) {
+    let engine = Engine::new().expect("engine");
+    let token = tailer(&engine);
+    let (addr, server) = serve_engine(&engine).await;
+    let mut ws = ws_connect(addr, "", &token.plaintext)
+        .await
+        .expect("connect");
+    publish_recorded(&engine, 1).await;
+    assert_eq!(next_json(&mut ws).await["id"], 1);
+    apply(&engine, change, &token);
+    publish_recorded(&engine, 2).await;
+    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("frame within 5s")
+        .expect("stream open")
+        .expect("frame ok");
+    match change {
+        Change::Unrelated => {
+            let frame: Value = serde_json::from_str(&msg.into_text().expect("text")).expect("json");
+            assert_eq!(frame["id"], 2, "{change:?}");
+        }
+        Change::Revoke | Change::DropAction => match msg {
+            Message::Close(Some(close)) => {
+                assert_eq!(u16::from(close.code), 1008, "{change:?}");
+                assert_eq!(close.reason, "access revoked");
+            }
+            other => panic!("{change:?}: expected a 1008 close, got {other:?}"),
+        },
+    }
+    let _ = ws.close(None).await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_tail_ends_when_its_token_is_revoked() {
+    ws_tail_after(Change::Revoke).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_tail_ends_when_its_role_loses_event_subscribe() {
+    ws_tail_after(Change::DropAction).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_tail_survives_an_unrelated_policy_change() {
+    ws_tail_after(Change::Unrelated).await;
+}
+
+async fn connect_tail_after(change: Change) {
+    let engine = Engine::new().expect("engine");
+    let token = tailer(&engine);
+    let (_, mut body) = connect_tail_as(&engine, &token.plaintext, b"{}").await;
+    publish_recorded(&engine, 1).await;
+    let (messages, end) = connect_messages_from(&mut body, 1).await;
+    assert_eq!(messages[0]["event"]["rowId"], "1", "{end:?}");
+    apply(&engine, change, &token);
+    publish_recorded(&engine, 2).await;
+    let (messages, end) = connect_messages_from(&mut body, 1).await;
+    match change {
+        Change::Unrelated => assert_eq!(messages[0]["event"]["rowId"], "2", "{end:?}"),
+        Change::Revoke | Change::DropAction => {
+            assert_eq!(messages, Vec::<Value>::new(), "{change:?}");
+            let end = end.expect("end-of-stream frame");
+            assert_eq!(end["error"]["code"], "permission_denied", "{change:?}");
+            assert_eq!(end["error"]["message"], "access revoked");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_tail_ends_when_its_token_is_revoked() {
+    connect_tail_after(Change::Revoke).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_tail_ends_when_its_role_loses_event_subscribe() {
+    connect_tail_after(Change::DropAction).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_tail_survives_an_unrelated_policy_change() {
+    connect_tail_after(Change::Unrelated).await;
 }
