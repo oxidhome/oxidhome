@@ -392,7 +392,7 @@ pub const PLUGINS_SERVICE_RESET_PLUGIN_NETWORK_GRANT_SPEC: ::connectrpc::Spec = 
 /// [`PreEncoded`](::connectrpc::PreEncoded) — see its `# Streaming
 /// example` doc.
 #[allow(clippy::type_complexity)]
-pub trait PluginsService: Send + Sync + 'static {
+pub trait PluginsService: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// List every plugin the host knows about: entries in the
     /// installed-plugin registry PLUS any dev-time argv-started
     /// instances whose plugin id isn't in the registry
@@ -419,9 +419,9 @@ pub trait PluginsService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListPluginsResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Install a plugin from a local source directory. Sensitive
     /// (`plugin.install` permission) — copies operator-supplied code
     /// into `<state_dir>/plugins/<plugin_id>/`. Same shape as
@@ -445,9 +445,9 @@ pub trait PluginsService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::InstallPluginResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Start a supervised instance of an installed plugin. Gated on
     /// `instance.start`. Same shape as
     /// `POST /api/v1/plugins/{plugin_id}/start`; blocks until the
@@ -471,9 +471,9 @@ pub trait PluginsService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::StartPluginResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Stop one or all running instances of a plugin. Gated on
     /// `instance.stop`. Idempotent — returns an empty `stopped_ids`
     /// when nothing was running.
@@ -496,9 +496,9 @@ pub trait PluginsService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::StopPluginResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Uninstall a plugin — removes `<state_dir>/plugins/<plugin_id>/`.
     /// Sensitive (`plugin.uninstall` permission). Refuses with FAILED_PRECONDITION
     /// if any instance of the plugin is running.
@@ -521,9 +521,9 @@ pub trait PluginsService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::UninstallPluginResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Set a plugin's network grant (Phase 8.5). Every rule must lie
     /// inside one the manifest requests: a grant narrows the request,
     /// never widens it (INVALID_ARGUMENT otherwise). Running instances
@@ -548,9 +548,9 @@ pub trait PluginsService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::SetPluginNetworkGrantResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Reset a plugin's network grant to what its manifest requests,
     /// restarting its running instances. `policy.manage`. Same shape as
     /// `DELETE /api/v1/plugins/{plugin_id}/network-grant`.
@@ -573,9 +573,9 @@ pub trait PluginsService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ResetPluginNetworkGrantResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -850,7 +850,7 @@ impl<T: PluginsService> PluginsServiceServer<T> {
         Self { inner }
     }
 }
-impl<T> Clone for PluginsServiceServer<T> {
+impl<T> ::std::clone::Clone for PluginsServiceServer<T> {
     fn clone(&self) -> Self {
         Self {
             inner: ::std::sync::Arc::clone(&self.inner),
@@ -862,52 +862,52 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
     fn lookup(
         &self,
         path: &str,
-    ) -> Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
+    ) -> ::std::option::Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
         let method = path.strip_prefix("oxidhome.v1.PluginsService/")?;
         match method {
             "ListPlugins" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(PLUGINS_SERVICE_LIST_PLUGINS_SPEC),
                 )
             }
             "InstallPlugin" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(PLUGINS_SERVICE_INSTALL_PLUGIN_SPEC),
                 )
             }
             "StartPlugin" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(PLUGINS_SERVICE_START_PLUGIN_SPEC),
                 )
             }
             "StopPlugin" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(PLUGINS_SERVICE_STOP_PLUGIN_SPEC),
                 )
             }
             "UninstallPlugin" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(PLUGINS_SERVICE_UNINSTALL_PLUGIN_SPEC),
                 )
             }
             "SetPluginNetworkGrant" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(PLUGINS_SERVICE_SET_PLUGIN_NETWORK_GRANT_SPEC),
                 )
             }
             "ResetPluginNetworkGrant" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(PLUGINS_SERVICE_RESET_PLUGIN_NETWORK_GRANT_SPEC),
                 )
             }
-            _ => None,
+            _ => ::std::option::Option::None,
         }
     }
     fn call_unary(
@@ -917,14 +917,15 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
         request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.PluginsService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.PluginsService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &request, &format);
         match method {
             "ListPlugins" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListPluginsRequest,
                     >(request.encoded()?, format)?;
@@ -946,7 +947,7 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
             }
             "InstallPlugin" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::InstallPluginRequest,
                     >(request.encoded()?, format)?;
@@ -968,7 +969,7 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
             }
             "StartPlugin" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::StartPluginRequest,
                     >(request.encoded()?, format)?;
@@ -990,7 +991,7 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
             }
             "StopPlugin" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::StopPluginRequest,
                     >(request.encoded()?, format)?;
@@ -1010,7 +1011,7 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
             }
             "UninstallPlugin" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::UninstallPluginRequest,
                     >(request.encoded()?, format)?;
@@ -1032,7 +1033,7 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
             }
             "SetPluginNetworkGrant" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::SetPluginNetworkGrantRequest,
                     >(request.encoded()?, format)?;
@@ -1054,7 +1055,7 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
             }
             "ResetPluginNetworkGrant" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ResetPluginNetworkGrantRequest,
                     >(request.encoded()?, format)?;
@@ -1084,7 +1085,8 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
         request: ::buffa::bytes::Bytes,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.PluginsService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.PluginsService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &request, &format);
@@ -1099,7 +1101,8 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.PluginsService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.PluginsService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -1114,7 +1117,8 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.PluginsService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.PluginsService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -1125,10 +1129,14 @@ impl<T: PluginsService> ::connectrpc::Dispatcher for PluginsServiceServer<T> {
 }
 /// Client for this service.
 ///
-/// Generic over `T: ClientTransport`. For **gRPC** (HTTP/2), use
-/// `Http2Connection` — it has honest `poll_ready` and composes with
-/// `tower::balance` for multi-connection load balancing. For **Connect
-/// over HTTP/1.1** (or unknown protocol), use `HttpClient`.
+/// Generic over `T: ClientTransport` whose response body error type
+/// converts into `Box<dyn std::error::Error + Send + Sync>` (both built-in
+/// transports qualify; a function generic over this client must repeat that
+/// bound as `<T::ResponseBody as connectrpc::http_body::Body>::Error:
+/// Into<Box<dyn std::error::Error + Send + Sync>>`). For
+/// **gRPC** (HTTP/2), use `Http2Connection` — it has honest `poll_ready`
+/// and composes with `tower::balance` for multi-connection load balancing.
+/// For **Connect over HTTP/1.1** (or unknown protocol), use `HttpClient`.
 ///
 /// # Example (gRPC / HTTP/2)
 ///
@@ -1188,7 +1196,11 @@ pub struct PluginsServiceClient<T> {
 impl<T> PluginsServiceClient<T>
 where
     T: ::connectrpc::client::ClientTransport,
-    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::fmt::Display,
+    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::convert::Into<
+        ::std::boxed::Box<
+            dyn ::std::error::Error + ::std::marker::Send + ::std::marker::Sync,
+        >,
+    >,
 {
     /// Create a new client with the given transport and configuration.
     pub fn new(transport: T, config: ::connectrpc::client::ClientConfig) -> Self {
@@ -1206,7 +1218,7 @@ where
     pub async fn list_plugins(
         &self,
         request: crate::proto::oxidhome::v1::ListPluginsRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListPluginsResponseView<
@@ -1227,7 +1239,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListPluginsRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListPluginsResponseView<
@@ -1251,7 +1263,7 @@ where
     pub async fn install_plugin(
         &self,
         request: crate::proto::oxidhome::v1::InstallPluginRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::InstallPluginResponseView<
@@ -1272,7 +1284,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::InstallPluginRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::InstallPluginResponseView<
@@ -1296,7 +1308,7 @@ where
     pub async fn start_plugin(
         &self,
         request: crate::proto::oxidhome::v1::StartPluginRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::StartPluginResponseView<
@@ -1317,7 +1329,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::StartPluginRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::StartPluginResponseView<
@@ -1341,7 +1353,7 @@ where
     pub async fn stop_plugin(
         &self,
         request: crate::proto::oxidhome::v1::StopPluginRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::StopPluginResponseView<
@@ -1362,7 +1374,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::StopPluginRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::StopPluginResponseView<
@@ -1386,7 +1398,7 @@ where
     pub async fn uninstall_plugin(
         &self,
         request: crate::proto::oxidhome::v1::UninstallPluginRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::UninstallPluginResponseView<
@@ -1407,7 +1419,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::UninstallPluginRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::UninstallPluginResponseView<
@@ -1431,7 +1443,7 @@ where
     pub async fn set_plugin_network_grant(
         &self,
         request: crate::proto::oxidhome::v1::SetPluginNetworkGrantRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::SetPluginNetworkGrantResponseView<
@@ -1452,7 +1464,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::SetPluginNetworkGrantRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::SetPluginNetworkGrantResponseView<
@@ -1476,7 +1488,7 @@ where
     pub async fn reset_plugin_network_grant(
         &self,
         request: crate::proto::oxidhome::v1::ResetPluginNetworkGrantRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ResetPluginNetworkGrantResponseView<
@@ -1497,7 +1509,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ResetPluginNetworkGrantRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ResetPluginNetworkGrantResponseView<

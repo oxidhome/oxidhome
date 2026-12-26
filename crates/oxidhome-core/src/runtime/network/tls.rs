@@ -58,6 +58,14 @@ pub(crate) struct TlsClient {
     pins: Arc<TlsPinStore>,
 }
 
+/// The rustls provider for every TLS connection. `ring` is chosen over
+/// `aws-lc-rs` to avoid its C/cmake build; rustls deprecates it only
+/// for lacking post-quantum key exchange.
+#[expect(deprecated, reason = "ring is chosen to avoid the aws-lc-rs C build")]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 impl std::fmt::Debug for TlsClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsClient")
@@ -71,7 +79,7 @@ impl TlsClient {
     #[must_use]
     pub(crate) fn new(pins: Arc<TlsPinStore>) -> Self {
         Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(ring_provider()),
             roots: Arc::new(tokio::sync::watch::Sender::new(Roots::Loading)),
             roots_started: AtomicBool::new(false),
             extra_roots: Vec::new(),
@@ -602,7 +610,7 @@ mod tests {
     fn first_use_verifier() -> Verifier {
         Verifier {
             roots: None,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(ring_provider()),
             tofu: true,
             trust: Mutex::new(None),
             seen: Mutex::new(None),

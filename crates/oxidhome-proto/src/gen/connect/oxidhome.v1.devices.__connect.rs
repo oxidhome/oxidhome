@@ -294,7 +294,7 @@ pub const DEVICES_SERVICE_LIST_DEVICE_STATE_CHANGES_SPEC: ::connectrpc::Spec = :
 /// [`PreEncoded`](::connectrpc::PreEncoded) — see its `# Streaming
 /// example` doc.
 #[allow(clippy::type_complexity)]
-pub trait DevicesService: Send + Sync + 'static {
+pub trait DevicesService: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// List every device any supervised instance has registered with
     /// the host. Snapshot; the ordering isn't stable across requests.
     /// Method noun repeats the service (`ListDevices`) so the message
@@ -319,9 +319,9 @@ pub trait DevicesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListDevicesResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Execute a capability command against a device. Sensitive
     /// (`device.command` permission) — controls physical actuation
     /// (switches, dimmers, locks). Same routing as the JSON
@@ -350,9 +350,9 @@ pub trait DevicesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ExecuteCommandResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// H2: current state of one device from the host-owned projection.
     /// Mirrors `GET /api/v1/devices/{id}/state`; `device.read`. An
     /// unknown device returns an empty `capabilities` list, not an
@@ -376,9 +376,9 @@ pub trait DevicesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::GetDeviceStateResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// H2: one page of the full-store snapshot, the resync primitive.
     /// Mirrors `GET /api/v1/devices/state`; `device.read`. A malformed
     /// `cursor` is `invalid_argument`; a cursor from an earlier daemon
@@ -403,9 +403,9 @@ pub trait DevicesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListDeviceStateResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// H2: cursor catch-up over the projection. Mirrors
     /// `GET /api/v1/devices/state/changes`; `device.read`.
     ///
@@ -427,9 +427,9 @@ pub trait DevicesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListDeviceStateChangesResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -646,7 +646,7 @@ impl<T: DevicesService> DevicesServiceServer<T> {
         Self { inner }
     }
 }
-impl<T> Clone for DevicesServiceServer<T> {
+impl<T> ::std::clone::Clone for DevicesServiceServer<T> {
     fn clone(&self) -> Self {
         Self {
             inner: ::std::sync::Arc::clone(&self.inner),
@@ -658,40 +658,40 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
     fn lookup(
         &self,
         path: &str,
-    ) -> Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
+    ) -> ::std::option::Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
         let method = path.strip_prefix("oxidhome.v1.DevicesService/")?;
         match method {
             "ListDevices" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(DEVICES_SERVICE_LIST_DEVICES_SPEC),
                 )
             }
             "ExecuteCommand" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(DEVICES_SERVICE_EXECUTE_COMMAND_SPEC),
                 )
             }
             "GetDeviceState" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(DEVICES_SERVICE_GET_DEVICE_STATE_SPEC),
                 )
             }
             "ListDeviceState" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(DEVICES_SERVICE_LIST_DEVICE_STATE_SPEC),
                 )
             }
             "ListDeviceStateChanges" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(DEVICES_SERVICE_LIST_DEVICE_STATE_CHANGES_SPEC),
                 )
             }
-            _ => None,
+            _ => ::std::option::Option::None,
         }
     }
     fn call_unary(
@@ -701,14 +701,15 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
         request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.DevicesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.DevicesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &request, &format);
         match method {
             "ListDevices" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListDevicesRequest,
                     >(request.encoded()?, format)?;
@@ -730,7 +731,7 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
             }
             "ExecuteCommand" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ExecuteCommandRequest,
                     >(request.encoded()?, format)?;
@@ -752,7 +753,7 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
             }
             "GetDeviceState" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::GetDeviceStateRequest,
                     >(request.encoded()?, format)?;
@@ -774,7 +775,7 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
             }
             "ListDeviceState" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListDeviceStateRequest,
                     >(request.encoded()?, format)?;
@@ -796,7 +797,7 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
             }
             "ListDeviceStateChanges" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListDeviceStateChangesRequest,
                     >(request.encoded()?, format)?;
@@ -826,7 +827,8 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
         request: ::buffa::bytes::Bytes,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.DevicesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.DevicesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &request, &format);
@@ -841,7 +843,8 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.DevicesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.DevicesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -856,7 +859,8 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.DevicesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.DevicesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -867,10 +871,14 @@ impl<T: DevicesService> ::connectrpc::Dispatcher for DevicesServiceServer<T> {
 }
 /// Client for this service.
 ///
-/// Generic over `T: ClientTransport`. For **gRPC** (HTTP/2), use
-/// `Http2Connection` — it has honest `poll_ready` and composes with
-/// `tower::balance` for multi-connection load balancing. For **Connect
-/// over HTTP/1.1** (or unknown protocol), use `HttpClient`.
+/// Generic over `T: ClientTransport` whose response body error type
+/// converts into `Box<dyn std::error::Error + Send + Sync>` (both built-in
+/// transports qualify; a function generic over this client must repeat that
+/// bound as `<T::ResponseBody as connectrpc::http_body::Body>::Error:
+/// Into<Box<dyn std::error::Error + Send + Sync>>`). For
+/// **gRPC** (HTTP/2), use `Http2Connection` — it has honest `poll_ready`
+/// and composes with `tower::balance` for multi-connection load balancing.
+/// For **Connect over HTTP/1.1** (or unknown protocol), use `HttpClient`.
 ///
 /// # Example (gRPC / HTTP/2)
 ///
@@ -930,7 +938,11 @@ pub struct DevicesServiceClient<T> {
 impl<T> DevicesServiceClient<T>
 where
     T: ::connectrpc::client::ClientTransport,
-    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::fmt::Display,
+    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::convert::Into<
+        ::std::boxed::Box<
+            dyn ::std::error::Error + ::std::marker::Send + ::std::marker::Sync,
+        >,
+    >,
 {
     /// Create a new client with the given transport and configuration.
     pub fn new(transport: T, config: ::connectrpc::client::ClientConfig) -> Self {
@@ -948,7 +960,7 @@ where
     pub async fn list_devices(
         &self,
         request: crate::proto::oxidhome::v1::ListDevicesRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListDevicesResponseView<
@@ -969,7 +981,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListDevicesRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListDevicesResponseView<
@@ -993,7 +1005,7 @@ where
     pub async fn execute_command(
         &self,
         request: crate::proto::oxidhome::v1::ExecuteCommandRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ExecuteCommandResponseView<
@@ -1014,7 +1026,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ExecuteCommandRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ExecuteCommandResponseView<
@@ -1038,7 +1050,7 @@ where
     pub async fn get_device_state(
         &self,
         request: crate::proto::oxidhome::v1::GetDeviceStateRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::GetDeviceStateResponseView<
@@ -1059,7 +1071,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::GetDeviceStateRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::GetDeviceStateResponseView<
@@ -1083,7 +1095,7 @@ where
     pub async fn list_device_state(
         &self,
         request: crate::proto::oxidhome::v1::ListDeviceStateRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListDeviceStateResponseView<
@@ -1104,7 +1116,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListDeviceStateRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListDeviceStateResponseView<
@@ -1128,7 +1140,7 @@ where
     pub async fn list_device_state_changes(
         &self,
         request: crate::proto::oxidhome::v1::ListDeviceStateChangesRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListDeviceStateChangesResponseView<
@@ -1149,7 +1161,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListDeviceStateChangesRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListDeviceStateChangesResponseView<

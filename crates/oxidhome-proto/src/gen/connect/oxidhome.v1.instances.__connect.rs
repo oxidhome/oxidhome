@@ -98,7 +98,7 @@ pub const INSTANCES_SERVICE_LIST_INSTANCES_SPEC: ::connectrpc::Spec = ::connectr
 /// [`PreEncoded`](::connectrpc::PreEncoded) — see its `# Streaming
 /// example` doc.
 #[allow(clippy::type_complexity)]
-pub trait InstancesService: Send + Sync + 'static {
+pub trait InstancesService: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// List every supervised instance the engine currently tracks.
     /// Response is unordered; the CLI / UI sort client-side.
     ///
@@ -126,9 +126,9 @@ pub trait InstancesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListInstancesResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -229,7 +229,7 @@ impl<T: InstancesService> InstancesServiceServer<T> {
         Self { inner }
     }
 }
-impl<T> Clone for InstancesServiceServer<T> {
+impl<T> ::std::clone::Clone for InstancesServiceServer<T> {
     fn clone(&self) -> Self {
         Self {
             inner: ::std::sync::Arc::clone(&self.inner),
@@ -241,16 +241,16 @@ impl<T: InstancesService> ::connectrpc::Dispatcher for InstancesServiceServer<T>
     fn lookup(
         &self,
         path: &str,
-    ) -> Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
+    ) -> ::std::option::Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
         let method = path.strip_prefix("oxidhome.v1.InstancesService/")?;
         match method {
             "ListInstances" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(INSTANCES_SERVICE_LIST_INSTANCES_SPEC),
                 )
             }
-            _ => None,
+            _ => ::std::option::Option::None,
         }
     }
     fn call_unary(
@@ -260,14 +260,15 @@ impl<T: InstancesService> ::connectrpc::Dispatcher for InstancesServiceServer<T>
         request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.InstancesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.InstancesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &request, &format);
         match method {
             "ListInstances" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListInstancesRequest,
                     >(request.encoded()?, format)?;
@@ -297,7 +298,8 @@ impl<T: InstancesService> ::connectrpc::Dispatcher for InstancesServiceServer<T>
         request: ::buffa::bytes::Bytes,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.InstancesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.InstancesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &request, &format);
@@ -312,7 +314,8 @@ impl<T: InstancesService> ::connectrpc::Dispatcher for InstancesServiceServer<T>
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.InstancesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.InstancesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -327,7 +330,8 @@ impl<T: InstancesService> ::connectrpc::Dispatcher for InstancesServiceServer<T>
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.InstancesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.InstancesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -338,10 +342,14 @@ impl<T: InstancesService> ::connectrpc::Dispatcher for InstancesServiceServer<T>
 }
 /// Client for this service.
 ///
-/// Generic over `T: ClientTransport`. For **gRPC** (HTTP/2), use
-/// `Http2Connection` — it has honest `poll_ready` and composes with
-/// `tower::balance` for multi-connection load balancing. For **Connect
-/// over HTTP/1.1** (or unknown protocol), use `HttpClient`.
+/// Generic over `T: ClientTransport` whose response body error type
+/// converts into `Box<dyn std::error::Error + Send + Sync>` (both built-in
+/// transports qualify; a function generic over this client must repeat that
+/// bound as `<T::ResponseBody as connectrpc::http_body::Body>::Error:
+/// Into<Box<dyn std::error::Error + Send + Sync>>`). For
+/// **gRPC** (HTTP/2), use `Http2Connection` — it has honest `poll_ready`
+/// and composes with `tower::balance` for multi-connection load balancing.
+/// For **Connect over HTTP/1.1** (or unknown protocol), use `HttpClient`.
 ///
 /// # Example (gRPC / HTTP/2)
 ///
@@ -401,7 +409,11 @@ pub struct InstancesServiceClient<T> {
 impl<T> InstancesServiceClient<T>
 where
     T: ::connectrpc::client::ClientTransport,
-    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::fmt::Display,
+    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::convert::Into<
+        ::std::boxed::Box<
+            dyn ::std::error::Error + ::std::marker::Send + ::std::marker::Sync,
+        >,
+    >,
 {
     /// Create a new client with the given transport and configuration.
     pub fn new(transport: T, config: ::connectrpc::client::ClientConfig) -> Self {
@@ -419,7 +431,7 @@ where
     pub async fn list_instances(
         &self,
         request: crate::proto::oxidhome::v1::ListInstancesRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListInstancesResponseView<
@@ -440,7 +452,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListInstancesRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListInstancesResponseView<

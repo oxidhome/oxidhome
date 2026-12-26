@@ -146,7 +146,7 @@ pub const NETWORK_SERVICE_RESET_TLS_PINS_SPEC: ::connectrpc::Spec = ::connectrpc
 /// [`PreEncoded`](::connectrpc::PreEncoded) — see its `# Streaming
 /// example` doc.
 #[allow(clippy::type_complexity)]
-pub trait NetworkService: Send + Sync + 'static {
+pub trait NetworkService: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// List pins, optionally for one instance. Gated on `instance.read`.
     ///
     /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
@@ -167,9 +167,9 @@ pub trait NetworkService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListTlsPinsResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Remove pins so the next request pins again. Owner token only
     /// (`policy.manage`). Needs an instance, or `all` to reset every pin.
     ///
@@ -191,9 +191,9 @@ pub trait NetworkService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ResetTlsPinsResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -323,7 +323,7 @@ impl<T: NetworkService> NetworkServiceServer<T> {
         Self { inner }
     }
 }
-impl<T> Clone for NetworkServiceServer<T> {
+impl<T> ::std::clone::Clone for NetworkServiceServer<T> {
     fn clone(&self) -> Self {
         Self {
             inner: ::std::sync::Arc::clone(&self.inner),
@@ -335,22 +335,22 @@ impl<T: NetworkService> ::connectrpc::Dispatcher for NetworkServiceServer<T> {
     fn lookup(
         &self,
         path: &str,
-    ) -> Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
+    ) -> ::std::option::Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
         let method = path.strip_prefix("oxidhome.v1.NetworkService/")?;
         match method {
             "ListTlsPins" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(NETWORK_SERVICE_LIST_TLS_PINS_SPEC),
                 )
             }
             "ResetTlsPins" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(NETWORK_SERVICE_RESET_TLS_PINS_SPEC),
                 )
             }
-            _ => None,
+            _ => ::std::option::Option::None,
         }
     }
     fn call_unary(
@@ -360,14 +360,15 @@ impl<T: NetworkService> ::connectrpc::Dispatcher for NetworkServiceServer<T> {
         request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.NetworkService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.NetworkService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &request, &format);
         match method {
             "ListTlsPins" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListTlsPinsRequest,
                     >(request.encoded()?, format)?;
@@ -389,7 +390,7 @@ impl<T: NetworkService> ::connectrpc::Dispatcher for NetworkServiceServer<T> {
             }
             "ResetTlsPins" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ResetTlsPinsRequest,
                     >(request.encoded()?, format)?;
@@ -419,7 +420,8 @@ impl<T: NetworkService> ::connectrpc::Dispatcher for NetworkServiceServer<T> {
         request: ::buffa::bytes::Bytes,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.NetworkService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.NetworkService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &request, &format);
@@ -434,7 +436,8 @@ impl<T: NetworkService> ::connectrpc::Dispatcher for NetworkServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.NetworkService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.NetworkService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -449,7 +452,8 @@ impl<T: NetworkService> ::connectrpc::Dispatcher for NetworkServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.NetworkService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.NetworkService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -460,10 +464,14 @@ impl<T: NetworkService> ::connectrpc::Dispatcher for NetworkServiceServer<T> {
 }
 /// Client for this service.
 ///
-/// Generic over `T: ClientTransport`. For **gRPC** (HTTP/2), use
-/// `Http2Connection` — it has honest `poll_ready` and composes with
-/// `tower::balance` for multi-connection load balancing. For **Connect
-/// over HTTP/1.1** (or unknown protocol), use `HttpClient`.
+/// Generic over `T: ClientTransport` whose response body error type
+/// converts into `Box<dyn std::error::Error + Send + Sync>` (both built-in
+/// transports qualify; a function generic over this client must repeat that
+/// bound as `<T::ResponseBody as connectrpc::http_body::Body>::Error:
+/// Into<Box<dyn std::error::Error + Send + Sync>>`). For
+/// **gRPC** (HTTP/2), use `Http2Connection` — it has honest `poll_ready`
+/// and composes with `tower::balance` for multi-connection load balancing.
+/// For **Connect over HTTP/1.1** (or unknown protocol), use `HttpClient`.
 ///
 /// # Example (gRPC / HTTP/2)
 ///
@@ -523,7 +531,11 @@ pub struct NetworkServiceClient<T> {
 impl<T> NetworkServiceClient<T>
 where
     T: ::connectrpc::client::ClientTransport,
-    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::fmt::Display,
+    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::convert::Into<
+        ::std::boxed::Box<
+            dyn ::std::error::Error + ::std::marker::Send + ::std::marker::Sync,
+        >,
+    >,
 {
     /// Create a new client with the given transport and configuration.
     pub fn new(transport: T, config: ::connectrpc::client::ClientConfig) -> Self {
@@ -541,7 +553,7 @@ where
     pub async fn list_tls_pins(
         &self,
         request: crate::proto::oxidhome::v1::ListTlsPinsRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListTlsPinsResponseView<
@@ -562,7 +574,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListTlsPinsRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListTlsPinsResponseView<
@@ -586,7 +598,7 @@ where
     pub async fn reset_tls_pins(
         &self,
         request: crate::proto::oxidhome::v1::ResetTlsPinsRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ResetTlsPinsResponseView<
@@ -607,7 +619,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ResetTlsPinsRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ResetTlsPinsResponseView<

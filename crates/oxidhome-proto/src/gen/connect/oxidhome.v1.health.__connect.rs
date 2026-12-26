@@ -100,7 +100,7 @@ pub const HEALTH_SERVICE_CHECK_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::se
 /// [`PreEncoded`](::connectrpc::PreEncoded) — see its `# Streaming
 /// example` doc.
 #[allow(clippy::type_complexity)]
-pub trait HealthService: Send + Sync + 'static {
+pub trait HealthService: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// Check returns the daemon's identity + version. Always returns
     /// OK on a reachable daemon. The future plugin-health rollup (which
     /// would surface per-plugin trap state) lands on a separate RPC
@@ -124,9 +124,9 @@ pub trait HealthService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::CheckResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -225,7 +225,7 @@ impl<T: HealthService> HealthServiceServer<T> {
         Self { inner }
     }
 }
-impl<T> Clone for HealthServiceServer<T> {
+impl<T> ::std::clone::Clone for HealthServiceServer<T> {
     fn clone(&self) -> Self {
         Self {
             inner: ::std::sync::Arc::clone(&self.inner),
@@ -237,16 +237,16 @@ impl<T: HealthService> ::connectrpc::Dispatcher for HealthServiceServer<T> {
     fn lookup(
         &self,
         path: &str,
-    ) -> Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
+    ) -> ::std::option::Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
         let method = path.strip_prefix("oxidhome.v1.HealthService/")?;
         match method {
             "Check" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(HEALTH_SERVICE_CHECK_SPEC),
                 )
             }
-            _ => None,
+            _ => ::std::option::Option::None,
         }
     }
     fn call_unary(
@@ -256,14 +256,15 @@ impl<T: HealthService> ::connectrpc::Dispatcher for HealthServiceServer<T> {
         request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.HealthService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.HealthService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &request, &format);
         match method {
             "Check" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::CheckRequest,
                     >(request.encoded()?, format)?;
@@ -291,7 +292,8 @@ impl<T: HealthService> ::connectrpc::Dispatcher for HealthServiceServer<T> {
         request: ::buffa::bytes::Bytes,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.HealthService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.HealthService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &request, &format);
@@ -306,7 +308,8 @@ impl<T: HealthService> ::connectrpc::Dispatcher for HealthServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.HealthService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.HealthService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -321,7 +324,8 @@ impl<T: HealthService> ::connectrpc::Dispatcher for HealthServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.HealthService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.HealthService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -332,10 +336,14 @@ impl<T: HealthService> ::connectrpc::Dispatcher for HealthServiceServer<T> {
 }
 /// Client for this service.
 ///
-/// Generic over `T: ClientTransport`. For **gRPC** (HTTP/2), use
-/// `Http2Connection` — it has honest `poll_ready` and composes with
-/// `tower::balance` for multi-connection load balancing. For **Connect
-/// over HTTP/1.1** (or unknown protocol), use `HttpClient`.
+/// Generic over `T: ClientTransport` whose response body error type
+/// converts into `Box<dyn std::error::Error + Send + Sync>` (both built-in
+/// transports qualify; a function generic over this client must repeat that
+/// bound as `<T::ResponseBody as connectrpc::http_body::Body>::Error:
+/// Into<Box<dyn std::error::Error + Send + Sync>>`). For
+/// **gRPC** (HTTP/2), use `Http2Connection` — it has honest `poll_ready`
+/// and composes with `tower::balance` for multi-connection load balancing.
+/// For **Connect over HTTP/1.1** (or unknown protocol), use `HttpClient`.
 ///
 /// # Example (gRPC / HTTP/2)
 ///
@@ -395,7 +403,11 @@ pub struct HealthServiceClient<T> {
 impl<T> HealthServiceClient<T>
 where
     T: ::connectrpc::client::ClientTransport,
-    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::fmt::Display,
+    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::convert::Into<
+        ::std::boxed::Box<
+            dyn ::std::error::Error + ::std::marker::Send + ::std::marker::Sync,
+        >,
+    >,
 {
     /// Create a new client with the given transport and configuration.
     pub fn new(transport: T, config: ::connectrpc::client::ClientConfig) -> Self {
@@ -413,7 +425,7 @@ where
     pub async fn check(
         &self,
         request: crate::proto::oxidhome::v1::CheckRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::CheckResponseView<'static>,
@@ -429,7 +441,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::CheckRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::CheckResponseView<'static>,

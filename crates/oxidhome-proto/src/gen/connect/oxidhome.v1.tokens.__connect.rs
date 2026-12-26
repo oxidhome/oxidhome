@@ -314,7 +314,7 @@ pub const TOKENS_SERVICE_LIST_TOKENS_SPEC: ::connectrpc::Spec = ::connectrpc::Sp
 /// [`PreEncoded`](::connectrpc::PreEncoded) — see its `# Streaming
 /// example` doc.
 #[allow(clippy::type_complexity)]
-pub trait TokensService: Send + Sync + 'static {
+pub trait TokensService: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// Mint a token. The response carries its bearer secret, once; the
     /// host keeps only the hash. Refuses an unknown role, `owner` (only
     /// the host assigns it) and the reserved `admin` label with
@@ -338,9 +338,9 @@ pub trait TokensService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::CreateTokenResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// List every token with its owner flag and roles. Never returns a
     /// secret or hash.
     ///
@@ -362,9 +362,9 @@ pub trait TokensService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListTokensResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -494,7 +494,7 @@ impl<T: TokensService> TokensServiceServer<T> {
         Self { inner }
     }
 }
-impl<T> Clone for TokensServiceServer<T> {
+impl<T> ::std::clone::Clone for TokensServiceServer<T> {
     fn clone(&self) -> Self {
         Self {
             inner: ::std::sync::Arc::clone(&self.inner),
@@ -506,22 +506,22 @@ impl<T: TokensService> ::connectrpc::Dispatcher for TokensServiceServer<T> {
     fn lookup(
         &self,
         path: &str,
-    ) -> Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
+    ) -> ::std::option::Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
         let method = path.strip_prefix("oxidhome.v1.TokensService/")?;
         match method {
             "CreateToken" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(TOKENS_SERVICE_CREATE_TOKEN_SPEC),
                 )
             }
             "ListTokens" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(TOKENS_SERVICE_LIST_TOKENS_SPEC),
                 )
             }
-            _ => None,
+            _ => ::std::option::Option::None,
         }
     }
     fn call_unary(
@@ -531,14 +531,15 @@ impl<T: TokensService> ::connectrpc::Dispatcher for TokensServiceServer<T> {
         request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.TokensService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.TokensService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &request, &format);
         match method {
             "CreateToken" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::CreateTokenRequest,
                     >(request.encoded()?, format)?;
@@ -560,7 +561,7 @@ impl<T: TokensService> ::connectrpc::Dispatcher for TokensServiceServer<T> {
             }
             "ListTokens" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListTokensRequest,
                     >(request.encoded()?, format)?;
@@ -588,7 +589,8 @@ impl<T: TokensService> ::connectrpc::Dispatcher for TokensServiceServer<T> {
         request: ::buffa::bytes::Bytes,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.TokensService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.TokensService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &request, &format);
@@ -603,7 +605,8 @@ impl<T: TokensService> ::connectrpc::Dispatcher for TokensServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.TokensService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.TokensService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -618,7 +621,8 @@ impl<T: TokensService> ::connectrpc::Dispatcher for TokensServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.TokensService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.TokensService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -629,10 +633,14 @@ impl<T: TokensService> ::connectrpc::Dispatcher for TokensServiceServer<T> {
 }
 /// Client for this service.
 ///
-/// Generic over `T: ClientTransport`. For **gRPC** (HTTP/2), use
-/// `Http2Connection` — it has honest `poll_ready` and composes with
-/// `tower::balance` for multi-connection load balancing. For **Connect
-/// over HTTP/1.1** (or unknown protocol), use `HttpClient`.
+/// Generic over `T: ClientTransport` whose response body error type
+/// converts into `Box<dyn std::error::Error + Send + Sync>` (both built-in
+/// transports qualify; a function generic over this client must repeat that
+/// bound as `<T::ResponseBody as connectrpc::http_body::Body>::Error:
+/// Into<Box<dyn std::error::Error + Send + Sync>>`). For
+/// **gRPC** (HTTP/2), use `Http2Connection` — it has honest `poll_ready`
+/// and composes with `tower::balance` for multi-connection load balancing.
+/// For **Connect over HTTP/1.1** (or unknown protocol), use `HttpClient`.
 ///
 /// # Example (gRPC / HTTP/2)
 ///
@@ -692,7 +700,11 @@ pub struct TokensServiceClient<T> {
 impl<T> TokensServiceClient<T>
 where
     T: ::connectrpc::client::ClientTransport,
-    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::fmt::Display,
+    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::convert::Into<
+        ::std::boxed::Box<
+            dyn ::std::error::Error + ::std::marker::Send + ::std::marker::Sync,
+        >,
+    >,
 {
     /// Create a new client with the given transport and configuration.
     pub fn new(transport: T, config: ::connectrpc::client::ClientConfig) -> Self {
@@ -710,7 +722,7 @@ where
     pub async fn create_token(
         &self,
         request: crate::proto::oxidhome::v1::CreateTokenRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::CreateTokenResponseView<
@@ -731,7 +743,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::CreateTokenRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::CreateTokenResponseView<
@@ -755,7 +767,7 @@ where
     pub async fn list_tokens(
         &self,
         request: crate::proto::oxidhome::v1::ListTokensRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListTokensResponseView<
@@ -776,7 +788,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListTokensRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListTokensResponseView<
@@ -875,7 +887,7 @@ pub const ROLES_SERVICE_DELETE_ROLE_SPEC: ::connectrpc::Spec = ::connectrpc::Spe
 /// [`PreEncoded`](::connectrpc::PreEncoded) — see its `# Streaming
 /// example` doc.
 #[allow(clippy::type_complexity)]
-pub trait RolesService: Send + Sync + 'static {
+pub trait RolesService: ::std::marker::Send + ::std::marker::Sync + 'static {
     /// The built-in roles, then the custom ones by name.
     ///
     /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
@@ -896,9 +908,9 @@ pub trait RolesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::ListRolesResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Define a custom role. ALREADY_EXISTS for a taken name;
     /// INVALID_ARGUMENT for a bad or built-in name or bad grants.
     ///
@@ -920,9 +932,9 @@ pub trait RolesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::CreateRoleResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Replace a custom role's grants. NOT_FOUND for an unknown name.
     ///
     /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
@@ -943,9 +955,9 @@ pub trait RolesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::UpdateRoleResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
     /// Delete a custom role. FAILED_PRECONDITION while live tokens hold
     /// it.
     ///
@@ -967,9 +979,9 @@ pub trait RolesService: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::proto::oxidhome::v1::DeleteRoleResponse,
-            > + Send + use<'a, Self>,
+            > + ::std::marker::Send + use<'a, Self>,
         >,
-    > + Send;
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -1157,7 +1169,7 @@ impl<T: RolesService> RolesServiceServer<T> {
         Self { inner }
     }
 }
-impl<T> Clone for RolesServiceServer<T> {
+impl<T> ::std::clone::Clone for RolesServiceServer<T> {
     fn clone(&self) -> Self {
         Self {
             inner: ::std::sync::Arc::clone(&self.inner),
@@ -1169,34 +1181,34 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
     fn lookup(
         &self,
         path: &str,
-    ) -> Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
+    ) -> ::std::option::Option<::connectrpc::dispatcher::codegen::MethodDescriptor> {
         let method = path.strip_prefix("oxidhome.v1.RolesService/")?;
         match method {
             "ListRoles" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(ROLES_SERVICE_LIST_ROLES_SPEC),
                 )
             }
             "CreateRole" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(ROLES_SERVICE_CREATE_ROLE_SPEC),
                 )
             }
             "UpdateRole" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(ROLES_SERVICE_UPDATE_ROLE_SPEC),
                 )
             }
             "DeleteRole" => {
-                Some(
+                ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(ROLES_SERVICE_DELETE_ROLE_SPEC),
                 )
             }
-            _ => None,
+            _ => ::std::option::Option::None,
         }
     }
     fn call_unary(
@@ -1206,14 +1218,15 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
         request: ::connectrpc::Payload,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.RolesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.RolesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &request, &format);
         match method {
             "ListRoles" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::ListRolesRequest,
                     >(request.encoded()?, format)?;
@@ -1233,7 +1246,7 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
             }
             "CreateRole" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::CreateRoleRequest,
                     >(request.encoded()?, format)?;
@@ -1253,7 +1266,7 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
             }
             "UpdateRole" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::UpdateRoleRequest,
                     >(request.encoded()?, format)?;
@@ -1273,7 +1286,7 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
             }
             "DeleteRole" => {
                 let svc = ::std::sync::Arc::clone(&self.inner);
-                Box::pin(async move {
+                ::std::boxed::Box::pin(async move {
                     let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
                         crate::proto::oxidhome::v1::DeleteRoleRequest,
                     >(request.encoded()?, format)?;
@@ -1301,7 +1314,8 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
         request: ::buffa::bytes::Bytes,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.RolesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.RolesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &request, &format);
@@ -1316,7 +1330,8 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::UnaryResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.RolesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.RolesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_unary(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -1331,7 +1346,8 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
         requests: ::connectrpc::dispatcher::codegen::RequestStream,
         format: ::connectrpc::CodecFormat,
     ) -> ::connectrpc::dispatcher::codegen::StreamingResult {
-        let Some(method) = path.strip_prefix("oxidhome.v1.RolesService/") else {
+        let ::std::option::Option::Some(method) = path
+            .strip_prefix("oxidhome.v1.RolesService/") else {
             return ::connectrpc::dispatcher::codegen::unimplemented_streaming(path);
         };
         let _ = (&ctx, &requests, &format);
@@ -1342,10 +1358,14 @@ impl<T: RolesService> ::connectrpc::Dispatcher for RolesServiceServer<T> {
 }
 /// Client for this service.
 ///
-/// Generic over `T: ClientTransport`. For **gRPC** (HTTP/2), use
-/// `Http2Connection` — it has honest `poll_ready` and composes with
-/// `tower::balance` for multi-connection load balancing. For **Connect
-/// over HTTP/1.1** (or unknown protocol), use `HttpClient`.
+/// Generic over `T: ClientTransport` whose response body error type
+/// converts into `Box<dyn std::error::Error + Send + Sync>` (both built-in
+/// transports qualify; a function generic over this client must repeat that
+/// bound as `<T::ResponseBody as connectrpc::http_body::Body>::Error:
+/// Into<Box<dyn std::error::Error + Send + Sync>>`). For
+/// **gRPC** (HTTP/2), use `Http2Connection` — it has honest `poll_ready`
+/// and composes with `tower::balance` for multi-connection load balancing.
+/// For **Connect over HTTP/1.1** (or unknown protocol), use `HttpClient`.
 ///
 /// # Example (gRPC / HTTP/2)
 ///
@@ -1405,7 +1425,11 @@ pub struct RolesServiceClient<T> {
 impl<T> RolesServiceClient<T>
 where
     T: ::connectrpc::client::ClientTransport,
-    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::fmt::Display,
+    <T::ResponseBody as ::connectrpc::http_body::Body>::Error: ::std::convert::Into<
+        ::std::boxed::Box<
+            dyn ::std::error::Error + ::std::marker::Send + ::std::marker::Sync,
+        >,
+    >,
 {
     /// Create a new client with the given transport and configuration.
     pub fn new(transport: T, config: ::connectrpc::client::ClientConfig) -> Self {
@@ -1423,7 +1447,7 @@ where
     pub async fn list_roles(
         &self,
         request: crate::proto::oxidhome::v1::ListRolesRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListRolesResponseView<'static>,
@@ -1442,7 +1466,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::ListRolesRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::ListRolesResponseView<'static>,
@@ -1464,7 +1488,7 @@ where
     pub async fn create_role(
         &self,
         request: crate::proto::oxidhome::v1::CreateRoleRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::CreateRoleResponseView<
@@ -1485,7 +1509,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::CreateRoleRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::CreateRoleResponseView<
@@ -1509,7 +1533,7 @@ where
     pub async fn update_role(
         &self,
         request: crate::proto::oxidhome::v1::UpdateRoleRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::UpdateRoleResponseView<
@@ -1530,7 +1554,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::UpdateRoleRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::UpdateRoleResponseView<
@@ -1554,7 +1578,7 @@ where
     pub async fn delete_role(
         &self,
         request: crate::proto::oxidhome::v1::DeleteRoleRequest,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::DeleteRoleResponseView<
@@ -1575,7 +1599,7 @@ where
         &self,
         request: crate::proto::oxidhome::v1::DeleteRoleRequest,
         options: ::connectrpc::client::CallOptions,
-    ) -> Result<
+    ) -> ::std::result::Result<
         ::connectrpc::client::UnaryResponse<
             ::buffa::view::OwnedView<
                 crate::proto::oxidhome::v1::__buffa::view::DeleteRoleResponseView<

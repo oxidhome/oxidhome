@@ -1944,7 +1944,7 @@ mod tests {
             matches!(
                 r,
                 Err(rusqlite::Error::SqliteFailure(e, _))
-                    if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+                    if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
             )
         };
         insert("at-cap", &at_cap).expect("mime at the cap is accepted");
