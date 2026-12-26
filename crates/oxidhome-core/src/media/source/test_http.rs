@@ -80,7 +80,7 @@ impl Server {
         respond: impl Fn(&str) -> Reply + Send + Sync + 'static,
     ) -> Self {
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::runtime::network::tls::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("versions")

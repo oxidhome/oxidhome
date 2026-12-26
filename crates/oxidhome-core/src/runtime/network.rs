@@ -39,7 +39,7 @@ mod dns;
 mod http;
 mod policy;
 mod sockets;
-mod tls;
+pub(crate) mod tls;
 
 pub use discovery::DiscoverySocket;
 pub(crate) use dns::DnsOverrides;

@@ -1044,8 +1044,14 @@ impl rustls::server::ResolvesServerCert for CurrentCert {
     }
 }
 
+/// The provider the daemon uses.
+#[expect(deprecated, reason = "ring is chosen to avoid the aws-lc-rs C build")]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn certified(cert: &Cert) -> Arc<rustls::sign::CertifiedKey> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ring_provider();
     let key = provider
         .key_provider
         .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -1071,18 +1077,15 @@ impl TlsServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls server");
         let addr = listener.local_addr().expect("local addr");
         let current = Arc::new(CurrentCert(std::sync::Mutex::new(certified(cert))));
-        let config =
-            Arc::new(
-                rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
                 .with_safe_default_protocol_versions()
                 .expect("versions")
                 .with_no_client_auth()
                 .with_cert_resolver(
                     Arc::clone(&current) as Arc<dyn rustls::server::ResolvesServerCert>
                 ),
-            );
+        );
         let served = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&served);
         std::thread::spawn(move || {
