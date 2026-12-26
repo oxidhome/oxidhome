@@ -2272,7 +2272,7 @@ pub(super) const MAX_TEXT_BODY_BYTES: usize = 3_670_016; // 3.5 * 1024 * 1024
 /// [`MAX_TEXT_BODY_BYTES`] — pre-fix, a valid 3 MiB blob
 /// (base64 ≈ 4 MiB) hit the text cap and was refused with
 /// 413, contradicting the advertised 4 MiB blob range.
-const MAX_BLOB_BODY_BYTES: usize = 5_767_168; // 5.5 * 1024 * 1024
+pub(super) const MAX_BLOB_BODY_BYTES: usize = 5_767_168; // 5.5 * 1024 * 1024
 
 /// M7: apply [`crate::redact::redact_json`] to an encoded resource
 /// body. The body is already under [`MAX_TEXT_BODY_BYTES`], so the

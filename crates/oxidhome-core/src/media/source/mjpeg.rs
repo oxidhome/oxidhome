@@ -32,7 +32,9 @@ use std::convert::Infallible;
 use std::pin::{Pin, pin};
 
 use bytes::{Buf as _, Bytes, BytesMut};
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, WWW_AUTHENTICATE};
+use http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, WWW_AUTHENTICATE,
+};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body_util::{BodyExt as _, Empty};
 use tokio::time::Instant;
@@ -49,6 +51,8 @@ use crate::state::tls_pins::PinKey;
 
 /// Most bytes of one part's body (one JPEG).
 pub const MAX_PART_BYTES: usize = 8 << 20;
+/// Most bytes of a snapshot from the camera's own URL (Kasa's limit).
+pub const MAX_SNAPSHOT_BYTES: usize = 4 << 20;
 /// Most bytes of one part's header block.
 pub const MAX_PART_HEAD_BYTES: usize = 8 * 1024;
 /// Longest multipart boundary (RFC 2046).
@@ -117,6 +121,70 @@ pub(super) async fn run(source: &NetworkSource, hub: &Hub) -> String {
     }
 }
 
+/// `GET` the camera's own snapshot URL (`source`'s endpoint, under the
+/// same addresses, redirects, auth and pins as a stream): one JPEG of
+/// at most [`MAX_SNAPSHOT_BYTES`], the head within [`CONNECT_TIMEOUT`]
+/// and the whole of it within the source's frame timeout.
+pub(super) async fn fetch_jpeg(source: &NetworkSource) -> Result<Bytes, String> {
+    let started = Instant::now();
+    let deadline = started + source.frame_timeout;
+    let head = (started + CONNECT_TIMEOUT).min(deadline);
+    let (exchange, target) = tokio::time::timeout_at(head, connect(source, head, "image/jpeg"))
+        .await
+        .map_err(|_| format!("snapshot: no answer within {:?}", head - started))??;
+    let origin = target.origin();
+    let too_big = || format!("{origin}: the snapshot is over {MAX_SNAPSHOT_BYTES} bytes");
+    let Exchange {
+        _sender,
+        mut conn,
+        response,
+    } = exchange;
+    let declared = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|len| len > MAX_SNAPSHOT_BYTES as u64) {
+        return Err(too_big());
+    }
+    let mut body = response.into_body();
+    let mut jpeg = BytesMut::new();
+    loop {
+        let frame = tokio::select! {
+            biased;
+            frame = tokio::time::timeout_at(deadline, body.frame()) => frame
+                .map_err(|_| format!("{origin}: no whole snapshot within {:?}", source.frame_timeout))?,
+            ended = async {
+                match conn.as_mut() {
+                    Some(conn) => conn.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // The body reads what the connection left; it then ends.
+                conn = None;
+                ended.map_err(|e| format!("{origin}: {}", hyper_error(e)))?;
+                continue;
+            }
+        };
+        match frame {
+            None => break,
+            Some(Err(e)) => return Err(format!("{origin}: {}", hyper_error(e))),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    if jpeg.len() + data.len() > MAX_SNAPSHOT_BYTES {
+                        return Err(too_big());
+                    }
+                    jpeg.extend_from_slice(&data);
+                }
+            }
+        }
+    }
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return Err(format!("{origin}: the snapshot isn't a JPEG"));
+    }
+    Ok(jpeg.freeze())
+}
+
 async fn stream(source: &NetworkSource, hub: &Hub) -> Result<Infallible, String> {
     let scheme = if source.plan.scheme == Scheme::Https {
         "https"
@@ -124,10 +192,14 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<Infallible, String>
         "http"
     };
     let started = Instant::now();
-    let (exchange, boundary) =
-        tokio::time::timeout(CONNECT_TIMEOUT, connect(source, started + CONNECT_TIMEOUT))
-            .await
-            .map_err(|_| format!("{scheme}: no answer within {CONNECT_TIMEOUT:?}"))??;
+    let (exchange, target) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect(source, started + CONNECT_TIMEOUT, MULTIPART),
+    )
+    .await
+    .map_err(|_| format!("{scheme}: no answer within {CONNECT_TIMEOUT:?}"))??;
+    let boundary =
+        boundary(exchange.response.headers()).map_err(|e| format!("{}: {e}", target.origin()))?;
     let Exchange {
         _sender,
         mut conn,
@@ -191,9 +263,16 @@ async fn stream(source: &NetworkSource, hub: &Hub) -> Result<Infallible, String>
     }
 }
 
-/// Request the endpoint, following redirects, until a
-/// `multipart/x-mixed-replace` answer; it and its boundary.
-async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange, String), String> {
+/// What a stream request accepts.
+const MULTIPART: &str = "multipart/x-mixed-replace, image/jpeg";
+
+/// Request the endpoint (accepting `accept`), following redirects,
+/// until a successful answer; it and where it came from.
+async fn connect(
+    source: &NetworkSource,
+    deadline: Instant,
+    accept: &'static str,
+) -> Result<(Exchange, Target), String> {
     let endpoint = &source.plan.endpoint;
     let tls = source.plan.scheme == Scheme::Https;
     // An IP literal as the URL parser writes it, so a redirect back to
@@ -227,7 +306,8 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
             credentials = None;
         }
         let hop_pin = pin.clone().filter(|_| at_home);
-        let mut exchange = request(source, &target, None, hop_pin.clone(), deadline).await?;
+        let mut exchange =
+            request(source, &target, accept, None, hop_pin.clone(), deadline).await?;
         // A challenge from the origin is answered once; a second `401`
         // fails below.
         if let (StatusCode::UNAUTHORIZED, Some((user, password))) =
@@ -235,7 +315,7 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
         {
             let auth = answer(&target, exchange.response.headers(), user, password)?;
             drop(exchange);
-            exchange = request(source, &target, Some(&auth), hop_pin, deadline).await?;
+            exchange = request(source, &target, accept, Some(&auth), hop_pin, deadline).await?;
         }
         let status = exchange.response.status();
         let location = exchange.response.headers().get(LOCATION);
@@ -250,9 +330,7 @@ async fn connect(source: &NetworkSource, deadline: Instant) -> Result<(Exchange,
         if !status.is_success() {
             return Err(format!("{}: the server answered {status}", target.origin()));
         }
-        let boundary = boundary(exchange.response.headers())
-            .map_err(|e| format!("{}: {e}", target.origin()))?;
-        return Ok((exchange, boundary));
+        return Ok((exchange, target));
     }
 }
 
@@ -303,11 +381,12 @@ fn is_redirect(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
-/// Send `GET` for `target` (with `auth`, and checking TLS against `pin`
+/// Send `GET` for `target` accepting `accept` (with `auth`, and checking TLS against `pin`
 /// when it names one) and wait for the response head, by `deadline`.
 async fn request(
     source: &NetworkSource,
     target: &Target,
+    accept: &'static str,
     auth: Option<&HeaderValue>,
     pin: Option<PinKey>,
     deadline: Instant,
@@ -333,7 +412,7 @@ async fn request(
     .map_err(|e| fail(&e))?;
     let mut request = http::Request::get(target.path.as_str())
         .header(HOST, target.authority())
-        .header(ACCEPT, "multipart/x-mixed-replace, image/jpeg");
+        .header(ACCEPT, accept);
     if let Some(auth) = auth {
         request = request.header(AUTHORIZATION, auth.clone());
     }
@@ -1439,5 +1518,70 @@ mod tests {
             to("http://127.1/").is_ok(),
             "the URL parser reads it as an address"
         );
+    }
+
+    /// A `200` carrying `body`, with or without a `Content-Length`.
+    fn still(body: &[u8], length: bool) -> Reply {
+        let length = if length {
+            format!("content-length: {}\r\n", body.len())
+        } else {
+            String::new()
+        };
+        let mut bytes =
+            format!("HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\n{length}\r\n").into_bytes();
+        bytes.extend_from_slice(body);
+        Reply::closed(bytes)
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_one_jpeg() {
+        for length in [true, false] {
+            let server = Server::start(move |_| still(&jpeg(3), length)).await;
+            let got = loopback(&server).snapshot().await.unwrap();
+            assert_eq!(&got[..], &jpeg(3)[..]);
+            let head = server.requests()[0].to_ascii_lowercase();
+            assert!(head.contains("accept: image/jpeg\r\n"), "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_must_be_a_jpeg_within_the_cap() {
+        let server = Server::start(|_| still(b"<html>no</html>", true)).await;
+        let why = loopback(&server).snapshot().await.unwrap_err();
+        assert!(why.contains("isn't a JPEG"), "{why}");
+        let mut big = jpeg(1);
+        big.resize(MAX_SNAPSHOT_BYTES + 1, 0);
+        for length in [true, false] {
+            let body = big.clone();
+            let server = Server::start(move |_| still(&body, length)).await;
+            let why = loopback(&server).snapshot().await.unwrap_err();
+            assert!(why.contains("over 4194304 bytes"), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_refused_by_the_policy_and_times_out() {
+        let server = Server::start(|_| still(&jpeg(1), true)).await;
+        let port = server.addr.port();
+        let refused = source(&Options {
+            scheme: Scheme::Http,
+            rules: Vec::new(),
+            host: "127.0.0.1",
+            port,
+            dns: &[],
+            credential: false,
+        });
+        let why = refused.snapshot().await.unwrap_err();
+        assert!(why.contains("no network rule allows"), "{why}");
+        assert_eq!(server.requests().len(), 0, "nothing connected");
+        // A head and then nothing: the whole fetch is bounded.
+        let server = Server::start(|_| {
+            Reply::open(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n\xff\xd8".to_vec())
+        })
+        .await;
+        let mut slow = loopback(&server);
+        slow.frame_timeout = Duration::from_millis(300);
+        let why = slow.snapshot().await.unwrap_err();
+        assert!(why.contains("no whole snapshot within"), "{why}");
     }
 }
