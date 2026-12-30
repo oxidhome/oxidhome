@@ -64,7 +64,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
 ]
 
@@ -266,7 +266,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smoothutf8",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -326,7 +326,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -352,7 +352,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sync_wrapper",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tower",
@@ -1449,9 +1449,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c61a58bdc092eb91bc2b8753f82109b0a317b892cc74da6e56141375da9326b"
+checksum = "061b5844292e0a0d04dd380535a212efb4bf30a8fc1bb08bbef2a91f2dd880fd"
 dependencies = [
  "ahash",
  "bytecount",
@@ -1477,9 +1477,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-graph"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5e5b98294f58c524d65562fed8c6d50c6326f4d85bccebe2407e96a004a393"
+checksum = "562c65aecec1eaa9953d8e7bda8d1c45a62f99a25604bd40d7fb25013c9f185d"
 dependencies = [
  "ahash",
  "jsonschema-value",
@@ -1489,18 +1489,18 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f85528c391db0b0197f06b8ebae6e75896619651f94af94d0328488bbda0cad5"
+checksum = "5b5be83ca0dc377cc2faa38cfe82265c72a27fb84f520c86f0c3840624320b45"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a339befdd8d68a7f4c4d0a68cd31daf31808a292395a9a48d193c7cd02fa066"
+checksum = "19679c4dfd7c10a27432b8159b09c5ab068b16e3f4d345553923cf52b5faaec2"
 dependencies = [
  "ahash",
  "bytecount",
@@ -1524,9 +1524,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -1660,9 +1660,9 @@ dependencies = [
 
 [[package]]
 name = "mp4-atom"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "327faeb7d11fc3735194fdaeaa82af72167801bf39dd3d6b2684c8fc5cd7fc19"
+checksum = "bf59a3b55b78fa7b0eeddb49f028a3d120e7582c613e5763719a25ac00531691"
 dependencies = [
  "derive_more",
  "num",
@@ -1860,7 +1860,7 @@ dependencies = [
  "serde_urlencoded",
  "sha2 0.11.3",
  "socket2 0.6.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
@@ -1883,7 +1883,7 @@ dependencies = [
  "ipnet",
  "semver",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "toml",
 ]
 
@@ -1903,7 +1903,7 @@ dependencies = [
  "oxidhome-wit",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tracing",
 ]
 
@@ -1917,7 +1917,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "toml",
 ]
@@ -2249,9 +2249,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcf808dd79a497cf7fac45f1035de324b0a5e2b1da251f63bc7aef1590e6fd5"
+checksum = "99d1575e5d3d1e095cf0ef4921d921074813f9599aa22ce3b2b9ed70a07d7c2d"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -2360,9 +2360,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.16.0"
+version = "3.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
+checksum = "1926ae6175835d2965f93664808b54539fee7e5a9a788369c3d23e7424627739"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2383,7 +2383,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sse-stream",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2396,9 +2396,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.16.0"
+version = "3.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a56cadc8545b7f9a7e68a544a35da53bbed24a8c23a36720a3fbbe128292c4f"
+checksum = "d8e03f27f6bbaefe16982bb28f011670157ab4272afc718a037d1c73535cdd6f"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -2580,7 +2580,7 @@ dependencies = [
  "bstr",
  "fallible-iterator",
  "hex",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2938,11 +2938,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -2958,13 +2958,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.5",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -3256,7 +3257,7 @@ dependencies = [
  "log",
  "rand 0.9.4",
  "sha1 0.10.6",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3272,7 +3273,7 @@ dependencies = [
  "log",
  "rand 0.10.5",
  "sha1 0.11.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3708,7 +3709,7 @@ dependencies = [
  "pulley-interpreter",
  "smallvec",
  "target-lexicon",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "wasmparser 0.263.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
@@ -3802,7 +3803,7 @@ dependencies = [
  "rand 0.10.5",
  "rustix",
  "rustix-linux-procfs",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "url",
@@ -4221,7 +4222,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
 ]
 
